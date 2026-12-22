@@ -92,6 +92,35 @@ class GuiApi:
         self._mgr.cancel_login()
         return {"ok": True}
 
+    def use_browser_login(self) -> dict[str, Any]:
+        ok = self._mgr.use_browser_login()
+        return {"ok": bool(ok), "message": "" if ok else "Окно входа уже закрыто"}
+
+    def login_frame(self) -> dict[str, Any]:
+        frame = self._mgr.login_frame()
+        if not frame or not frame.get("seq"):
+            return {"ok": True, "seq": 0}
+        frame["ok"] = True
+        return frame
+
+    def login_input(self, item: Any) -> dict[str, Any]:
+        if isinstance(item, str):
+            try:
+                import json
+
+                item = json.loads(item)
+            except Exception:
+                return {"ok": False}
+        ok = self._mgr.login_input(item)
+        return {"ok": bool(ok)}
+
+    # ----- updates
+    def check_updates(self) -> dict[str, Any]:
+        return self._mgr.check_update()
+
+    def install_update(self, asset_url: str = "", latest: str = "", asset_name: str = "") -> dict[str, Any]:
+        return self._mgr.install_update(str(asset_url or ""), str(latest or ""), str(asset_name or ""))
+
     # ----- controls
     def refresh_usage(self) -> dict[str, Any]:
         self._mgr.tray_refresh_usage()

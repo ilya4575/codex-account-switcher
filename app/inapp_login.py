@@ -71,8 +71,12 @@ class InAppLogin:
         self.stop_event = threading.Event()
         self.done_event = threading.Event()
         self.reply_q: "queue.Queue[tuple[str, str]]" = queue.Queue()
+        self.input_q: "queue.Queue[dict[str, Any]]" = queue.Queue()
         self._activation: Optional[tuple[str, str]] = None  # (id, phone)
         self._code: Optional[str] = None
+        self.frame_lock = threading.Lock()
+        self._frame: Optional[dict[str, Any]] = None
+        self.frame_seq = 0
 
     # ------------------------------------------------------------------ lifecycle
     def start(self, auth_url: str) -> None:
@@ -95,6 +99,60 @@ class InAppLogin:
                 pass
         if self.thread is not None and self.thread is not threading.current_thread():
             self.thread.join(timeout=2.0)
+
+    # ------------------------------------------------------------------ GUI bridge
+    def has_frame(self) -> bool:
+        with self.frame_lock:
+            return self._frame is not None
+
+    def get_frame(self) -> dict[str, Any]:
+        with self.frame_lock:
+            f = self._frame
+            if f is None:
+                return {"seq": 0}
+            return dict(f)
+
+    def queue_input(self, item: dict[str, Any]) -> None:
+        if isinstance(item, dict):
+            self.input_q.put(item)
+
+    def _dispatch_input(self, item: dict[str, Any]) -> None:
+        if self.cdp is None:
+            return
+        t = item.get("t")
+        if t == "text":
+            text = str(item.get("text") or "")
+            if text:
+                self.cdp.call("Input.insertText", {"text": text}, timeout=5)
+            return
+        if t == "mouse":
+            ev = str(item.get("ev") or "mouseMoved")
+            params: dict[str, Any] = {
+                "type": ev,
+                "x": float(item.get("x") or 0),
+                "y": float(item.get("y") or 0),
+            }
+            if ev == "mouseWheel":
+                params["deltaX"] = 0
+                params["deltaY"] = float(item.get("dy") or 0)
+            else:
+                params["button"] = str(item.get("button") or "none")
+                params["buttons"] = int(item.get("buttons") or 0)
+                params["clickCount"] = int(item.get("clicks") or 1)
+            self.cdp.call("Input.dispatchMouseEvent", params, timeout=5)
+            return
+        if t == "key":
+            ev = str(item.get("ev") or "rawKeyDown")
+            vk = int(item.get("vk") or 0)
+            params = {
+                "type": ev,
+                "key": str(item.get("key") or ""),
+                "code": str(item.get("code") or ""),
+                "windowsVirtualKeyCode": vk,
+                "nativeVirtualKeyCode": vk,
+                "modifiers": int(item.get("mods") or 0),
+            }
+            self.cdp.call("Input.dispatchKeyEvent", params, timeout=5)
 
     def _cleanup(self) -> None:
         try:
@@ -191,6 +249,14 @@ class InAppLogin:
         self.cdp.call("Runtime.enable", timeout=6)
         self.cdp.call("Page.enable", timeout=6)
         try:
+            self.cdp.call(
+                "Page.startScreencast",
+                {"format": "jpeg", "quality": 62, "maxWidth": 520, "maxHeight": 780, "everyNthFrame": 1},
+                timeout=6,
+            )
+        except Exception as e:
+            log(f"inapp-login: startScreencast failed: {e}")
+        try:
             self.cdp.call("Runtime.addBinding", {"name": "__ddLoginSend"}, timeout=6)
         except Exception as e:
             log(f"inapp-login: addBinding failed: {e}")
@@ -238,6 +304,26 @@ class InAppLogin:
                             self._handle(json.loads(p.get("payload") or "{}"))
                         except Exception as e:
                             log(f"inapp-login: handle error: {e}")
+                elif m == "Page.screencastFrame":
+                    p = ev.get("params") or {}
+                    data = p.get("data") or ""
+                    meta = p.get("metadata") or {}
+                    if data:
+                        with self.frame_lock:
+                            self.frame_seq += 1
+                            self._frame = {
+                                "seq": self.frame_seq,
+                                "data": data,
+                                "w": int(meta.get("deviceWidth") or 0),
+                                "h": int(meta.get("deviceHeight") or 0),
+                                "ts": time.time(),
+                            }
+                    sid = p.get("sessionId")
+                    if sid is not None and self.cdp is not None:
+                        try:
+                            self.cdp.call("Page.screencastFrameAck", {"sessionId": sid}, timeout=3)
+                        except Exception:
+                            pass
                 elif m == "Page.frameNavigated":
                     frame = (ev.get("params") or {}).get("frame") or {}
                     url = str(frame.get("url") or "")
@@ -245,6 +331,16 @@ class InAppLogin:
                         self.on_event("completed", url)
                         self.done_event.set()
                         break
+            # flush user input queued by the GUI bridge (same single ws, loop thread only)
+            while not self.input_q.empty():
+                try:
+                    item = self.input_q.get_nowait()
+                except queue.Empty:
+                    break
+                try:
+                    self._dispatch_input(item)
+                except Exception as e:
+                    log(f"inapp-login: input failed: {e}")
             # flush replies produced by worker threads (single-threaded ws use)
             while not self.reply_q.empty():
                 try:

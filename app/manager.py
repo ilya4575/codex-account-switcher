@@ -11,11 +11,13 @@ import msvcrt
 import os
 import re
 import shutil
+import subprocess
 import sys
 import threading
 import time
 import traceback
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
 from typing import Any
 
 import psutil
@@ -37,6 +39,7 @@ from .codex_app import (
 from .common import (
     ACTIVE_USAGE_INTERVAL,
     APP_DIR,
+    APP_VERSION,
     AUTH_PATH,
     BACKUP_DIR,
     DATA_DIR,
@@ -44,6 +47,8 @@ from .common import (
     INSTANCE_LOCK,
     MAX_ACCOUNTS,
     OTHER_USAGE_INTERVAL,
+    REPO_SLUG,
+    ROOT,
     TMP_DIR,
     USAGE_WORKERS,
     atomic_write_bytes,
@@ -93,6 +98,19 @@ def _plan_label(plan: str) -> str:
     }
     low = p.lower()
     return known.get(low, low[:1].upper() + low[1:])
+
+
+def _version_key(v: str) -> tuple[int, ...]:
+    parts: list[int] = []
+    for chunk in re.split(r"[^0-9]+", str(v or "")):
+        if chunk:
+            try:
+                parts.append(int(chunk))
+            except ValueError:
+                parts.append(0)
+    while len(parts) < 3:
+        parts.append(0)
+    return tuple(parts[:4])
 
 
 def _short_error(e: Exception) -> str:
@@ -298,6 +316,9 @@ class Manager:
         self.login_cancel_event: threading.Event | None = None
         self.inapp: InAppLogin | None = None
         self.login_credentials: dict[str, Any] | None = None
+        self.login_inapp = False
+        self.login_error: str | None = None
+        self.login_hint: str = ""
         self.usage: UsageMonitor | None = None
 
         self.grace_until = 0.0
@@ -1051,7 +1072,10 @@ class Manager:
         try:
             creds = credentials if isinstance(credentials, dict) else None
             self.login_credentials = creds
-            in_app = bool(creds and creds.get("mode") in ("password", "google"))
+            self.login_error = None
+            self.login_hint = ""
+            self.login_inapp = bool(creds and creds.get("mode") in ("password", "google"))
+            in_app = self.login_inapp
             text = "Вход в приложении…" if in_app else "Ожидание входа в браузере…"
             self._set_busy({"kind": "login", "text": text, "started": time.time()})
             cancel = threading.Event()
@@ -1074,6 +1098,26 @@ class Manager:
     def _on_inapp_event(self, kind: str, payload: Any) -> None:
         """Progress from the in-app login panel -> notices and UI refresh."""
         self.ui_check_next = 0.0
+        hints = {
+            "installed": "Открываю страницу входа…",
+            "opened": "Заполняю данные…",
+            "filled_email": "Ввожу email…",
+            "filled_password": "Ввожу пароль…",
+            "clicked_google": "Перехожу к Google…",
+            "filled_google_email": "Ввожу Google email…",
+            "filled_google_password": "Ввожу Google пароль…",
+            "filled_phone": "Ввожу номер телефона…",
+            "filled_code": "Ввожу SMS-код…",
+            "captcha": "Пройдите проверку «я не робот» во встроенном окне",
+            "google_blocked": "Google отклонил вход — попробуйте пароль или откройте в браузере",
+            "phone_manual": "Введите номер телефона во встроенном окне",
+            "code_manual": "Введите SMS-код во встроенном окне",
+        }
+        if kind in hints:
+            self.login_hint = hints[kind]
+        if kind == "error":
+            self.login_error = str(payload)[:300]
+            self.login_hint = "Вход в приложении не удался"
         if kind == "phone_ready":
             self._push_notice(f"Телефон получен: {payload} — ввожу номер", "info")
         elif kind == "code_ready":
@@ -1143,9 +1187,11 @@ class Manager:
                 self._push_notice(f"Аккаунт добавлен: {email}", "good")
         except UpstreamError as e:
             log(f"login failed: {e}")
+            self.login_error = str(e)[:300]
             self._push_notice("Не удалось войти: " + str(e)[:160], "error")
         except Exception as e:
             log("login crashed: " + traceback.format_exc()[:900])
+            self.login_error = _short_error(e)
             self._push_notice("Ошибка входа: " + _short_error(e), "error")
         finally:
             if self.inapp is not None:
@@ -1155,6 +1201,7 @@ class Manager:
                     pass
                 self.inapp = None
             self.login_credentials = None
+            self.login_inapp = False
             try:
                 login.close()
             except Exception:
@@ -1323,6 +1370,146 @@ class Manager:
             return False
         return True
 
+    def use_browser_login(self) -> bool:
+        if self.login is None:
+            self._push_notice("Окно входа уже закрыто", "warn")
+            return False
+        self.login_inapp = False
+        if self.inapp is not None:
+            try:
+                self.inapp.close()
+            except Exception:
+                pass
+            self.inapp = None
+        try:
+            self.login.open_browser()
+        except Exception as e:
+            log(f"login: open browser failed: {e}")
+            return False
+        self.ui_check_next = 0.0
+        self._push_notice("Продолжаю вход в браузере", "info")
+        return True
+
+    def login_frame(self) -> dict[str, Any]:
+        try:
+            if self.inapp is None:
+                return {"seq": 0}
+            return self.inapp.get_frame()
+        except Exception:
+            return {"seq": 0}
+
+    def login_input(self, item: Any) -> bool:
+        try:
+            if self.inapp is None or not isinstance(item, dict):
+                return False
+            self.inapp.queue_input(item)
+            return True
+        except Exception:
+            return False
+
+    # ------------------------------------------------------------------ updates
+    def check_update(self) -> dict[str, Any]:
+        url = f"https://api.github.com/repos/{REPO_SLUG}/releases/latest"
+        current = APP_VERSION
+        try:
+            r = requests.get(
+                url,
+                timeout=12,
+                headers={"Accept": "application/vnd.github+json", "User-Agent": "CodexAccountSwitcher"},
+            )
+        except Exception as e:
+            return {"ok": False, "message": "Не удалось проверить обновления: " + _short_error(e), "current": current}
+        if r.status_code == 404:
+            return {"ok": True, "current": current, "latest": current, "has_update": False}
+        if r.status_code != 200:
+            return {"ok": False, "message": f"GitHub ответил {r.status_code}", "current": current}
+        try:
+            data = r.json()
+        except Exception:
+            return {"ok": False, "message": "Некорректный ответ GitHub", "current": current}
+        tag = str(data.get("tag_name") or "").strip()
+        latest = tag.lstrip("vV")
+        asset_url = ""
+        asset_name = ""
+        for a in data.get("assets") or []:
+            name = str(a.get("name") or "")
+            if name.lower().endswith(".exe"):
+                asset_url = str(a.get("browser_download_url") or "")
+                asset_name = name
+                break
+        has_update = bool(latest and _version_key(latest) > _version_key(current))
+        return {
+            "ok": True,
+            "current": current,
+            "latest": latest,
+            "tag": tag,
+            "has_update": has_update,
+            "asset_url": asset_url,
+            "asset_name": asset_name,
+            "html_url": str(data.get("html_url") or ""),
+            "notes": str(data.get("body") or "")[:1500],
+        }
+
+    def install_update(self, asset_url: str, latest: str, asset_name: str = "") -> dict[str, Any]:
+        if not getattr(sys, "frozen", False):
+            return {"ok": False, "message": "Автообновление работает только у собранного exe"}
+        if not asset_url:
+            return {"ok": False, "message": "В релизе нет exe-ассета"}
+        target = Path(sys.executable).resolve()
+        upd_dir = ROOT / "update"
+        upd_dir.mkdir(parents=True, exist_ok=True)
+        new_exe = upd_dir / (asset_name or "CodexAccountSwitcher.exe")
+        if new_exe.resolve() == target:
+            return {"ok": False, "message": "Скачанный файл совпадает с текущим exe"}
+        try:
+            with requests.get(asset_url, timeout=120, stream=True, headers={"User-Agent": "CodexAccountSwitcher"}) as r:
+                r.raise_for_status()
+                tmp = new_exe.with_name(new_exe.name + ".part")
+                with open(tmp, "wb") as f:
+                    for chunk in r.iter_content(64 * 1024):
+                        if chunk:
+                            f.write(chunk)
+                os.replace(tmp, new_exe)
+        except Exception as e:
+            return {"ok": False, "message": "Не удалось скачать обновление: " + _short_error(e)}
+        try:
+            self._spawn_exe_update(new_exe, target)
+        except Exception as e:
+            return {"ok": False, "message": "Не удалось запустить обновление: " + _short_error(e)}
+        self._push_notice(f"Обновление {latest} установится после перезапуска…", "info")
+
+        def _quit_soon() -> None:
+            time.sleep(0.8)
+            self.quit_app()
+
+        threading.Thread(target=_quit_soon, daemon=True, name="update-quit").start()
+        return {"ok": True, "message": f"Скачано {latest}. Перезапускаю…"}
+
+    def _spawn_exe_update(self, new_exe: Path, target: Path) -> None:
+        def _q(p: Path) -> str:
+            return str(p).replace("'", "''")
+
+        ps = (
+            f"$p={os.getpid()};"
+            f"try{{Wait-Process -Id $p -Timeout 40 -ErrorAction SilentlyContinue}}catch{{}};"
+            "Start-Sleep -Milliseconds 500;"
+            f"Copy-Item -LiteralPath '{_q(new_exe)}' -Destination '{_q(target)}' -Force;"
+            f"Start-Process -FilePath '{_q(target)}'"
+        )
+        flags = (
+            getattr(subprocess, "DETACHED_PROCESS", 0)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        )
+        subprocess.Popen(
+            ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
+            creationflags=flags,
+        )
+
     def cancel_login(self) -> bool:
         if self.login_cancel_event is None:
             return False
@@ -1368,7 +1555,12 @@ class Manager:
         state["login"] = {
             "active": bool(busy.get("kind") == "login"),
             "url": login_url,
+            "inapp": bool(self.login_inapp and self.inapp is not None),
+            "error": self.login_error or "",
+            "hint": self.login_hint or "",
+            "has_frame": bool(self.inapp is not None and self.inapp.has_frame()),
         }
+        state["version"] = APP_VERSION
         return state
 
     def open_codex(self) -> None:

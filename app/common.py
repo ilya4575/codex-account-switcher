@@ -69,6 +69,9 @@ def pick_free_port() -> int:
 
 MAX_ACCOUNTS = 100
 
+APP_VERSION = "1.2.0"
+REPO_SLUG = "ilya4575/codex-account-switcher"
+
 # How often (seconds) usage is refreshed.
 ACTIVE_USAGE_INTERVAL = 10
 OTHER_USAGE_INTERVAL = 120
