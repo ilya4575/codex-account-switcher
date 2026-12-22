@@ -116,6 +116,12 @@ class GuiApi:
         self._mgr.set_show_pill(bool(value))
         return {"ok": True}
 
+    def set_upstream_proxy(self, value: str) -> dict[str, Any]:
+        ok, message = self._mgr.set_upstream_proxy(str(value or ""))
+        if ok:
+            message = "Маршрут: " + message
+        return {"ok": bool(ok), "message": message}
+
     def set_startup(self, value: bool) -> dict[str, Any]:
         ok = set_startup(bool(value))
         return {"ok": bool(ok), "value": startup_enabled(), "message": "" if ok else "Не удалось изменить автозагрузку"}

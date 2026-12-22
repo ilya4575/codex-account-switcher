@@ -21,7 +21,7 @@ from typing import Any
 import psutil
 import requests
 
-from . import dpapi
+from . import dpapi, netfix
 from .codex_app import (
     CDP,
     app_processes,
@@ -66,6 +66,7 @@ from .upstream import (
     AccessBlocked,
     ChatGptLogin,
     NetworkError,
+    RegionBlocked,
     TokenExpired,
     Unauthorized,
     UpstreamError,
@@ -99,6 +100,8 @@ def _short_error(e: Exception) -> str:
         return "токен истёк"
     if isinstance(e, Unauthorized):
         return "сессия недействительна (401)"
+    if isinstance(e, RegionBlocked):
+        return "OpenAI не поддерживает регион выхода — включите VPN/прокси"
     if isinstance(e, AccessBlocked):
         return "нет доступа к chatgpt.com (Cloudflare 403) — включите VPN/прокси"
     if isinstance(e, NetworkError):
@@ -111,6 +114,9 @@ def _short_error(e: Exception) -> str:
     if "<" in s and ">" in s:
         s = re.sub(r"<[^>]*>", " ", s)
     s = re.sub(r"\s+", " ", s).strip()
+    low = s.lower()
+    if "unsupported_country_region_territory" in low or ("request_forbidden" in low and "country" in low):
+        return "OpenAI не поддерживает регион выхода — включите VPN/прокси"
     if "HTTP 403" in s:
         return "нет доступа к chatgpt.com (HTTP 403) — включите VPN/прокси"
     return (s or type(e).__name__)[:150]
@@ -165,16 +171,24 @@ class UsageMonitor(threading.Thread):
         except Exception:
             pass
 
-    def _check(self, pid: str, allow_refresh: bool) -> tuple[str, str, Any, bool]:
+    def _check(self, pid: str, allow_refresh: bool) -> tuple[str, str, Any, str]:
         try:
             limits = check_profile_usage(pid, self.store, allow_refresh=allow_refresh)
             self.store.update_usage(pid, limits, None)
-            return ("ok", pid, limits, False)
+            return ("ok", pid, limits, "")
         except Exception as e:
             msg = _short_error(e)
-            connectivity = isinstance(e, (AccessBlocked, NetworkError, requests.exceptions.RequestException))
+            low = str(e).lower()
+            if isinstance(e, RegionBlocked) or "unsupported_country_region_territory" in low:
+                kind = "region"
+            elif isinstance(e, AccessBlocked):
+                kind = "blocked"
+            elif isinstance(e, (NetworkError, requests.exceptions.RequestException)):
+                kind = "network"
+            else:
+                kind = ""
             self.store.update_usage(pid, None, msg)
-            return ("err", pid, msg, connectivity)
+            return ("err", pid, msg, kind)
 
     def run(self) -> None:
         time.sleep(1.0)
@@ -218,15 +232,18 @@ class UsageMonitor(threading.Thread):
                     futs[self.pool.submit(self._check, pid, pid != active)] = pid
                 errors = 0
                 connectivity_errors = 0
+                region_errors = 0
                 any_ok = False
                 for fut in as_completed(futs):
                     pid = futs[fut]
                     try:
-                        status, _, payload, connectivity = fut.result()
+                        status, _, payload, kind = fut.result()
                         if status == "err":
                             errors += 1
-                            if connectivity:
+                            if kind:
                                 connectivity_errors += 1
+                            if kind == "region":
+                                region_errors += 1
                             streak = self.fail_streak.get(pid, 0) + 1
                             self.fail_streak[pid] = streak
                             if streak == 1 or streak % 12 == 0:
@@ -242,11 +259,17 @@ class UsageMonitor(threading.Thread):
                     self.net_error_text = ""
                 elif errors and connectivity_errors == errors:
                     self.net_down = True
-                    self.net_error_text = "Нет доступа к chatgpt.com. Включите VPN/прокси — лимиты обновятся автоматически."
+                    if region_errors:
+                        self.net_error_text = (
+                            "OpenAI не поддерживает регион выхода (unsupported_country_region_territory). "
+                            "Включите VPN/прокси с поддерживаемой страной — обход DPI не меняет страну IP."
+                        )
+                    else:
+                        self.net_error_text = "Нет доступа к chatgpt.com. Включите VPN/прокси — лимиты обновятся автоматически."
                     now_t = time.time()
                     if now_t - self._last_net_log > 60.0:
                         self._last_net_log = now_t
-                        log("usage: chatgpt.com is unreachable (403/timeout); backing off, last known limits kept")
+                        log("usage: chatgpt.com is unreachable (region/403/timeout); backing off, last known limits kept")
                 self.manager.on_usage_batch_done(due)
             except Exception:
                 log("usage monitor error: " + traceback.format_exc()[:800])
@@ -261,6 +284,7 @@ class Manager:
     def __init__(self) -> None:
         ensure_dirs()
         self.store = ProfileStore()
+        self.apply_route_setting()
         self.ui_js = UI_JS_PATH.read_text(encoding="utf-8")
         self.cdp: CDP | None = None
         self.busy: dict[str, Any] | None = None
@@ -417,6 +441,42 @@ class Manager:
     def _get_notice(self) -> dict[str, Any] | None:
         with self.notice_lock:
             return dict(self.notice) if self.notice else None
+
+    # ------------------------------------------------------------------ network route
+    def apply_route_setting(self) -> None:
+        """Load the saved egress preference into netfix before anything dials out."""
+        try:
+            raw = str(self.store.get_setting("upstream_proxy", "") or "").strip()
+        except Exception:
+            raw = ""
+        netfix.set_upstream_preference(raw)
+        info = netfix.route_info()
+        log(f"route: {info['label']} (setting: {raw or 'auto'})")
+
+    def set_upstream_proxy(self, raw: str) -> tuple[bool, str]:
+        """auto ('') / 'off' (DPI bypass only) / explicit http(s)/socks5 proxy URL."""
+        text = str(raw or "").strip()
+        if text and not netfix.is_off_value(text) and not netfix.normalize_proxy_url(text):
+            return False, "Некорректный адрес прокси (пример: http://127.0.0.1:10809 или socks5://127.0.0.1:1080)"
+        netfix.set_upstream_preference(text)
+        try:
+            self.store.update_settings(upstream_proxy=text)
+        except Exception as e:
+            log(f"route: could not save setting: {e}")
+        info = netfix.route_info()
+        log(f"route -> {info['label']} (setting: {text or 'auto'})")
+        usage = getattr(self, "usage", None)
+        if usage is not None:
+            try:
+                usage.fail_streak.clear()
+                usage.net_down = False
+                usage.net_error_text = ""
+                usage.force_all_now()
+            except Exception:
+                pass
+        self.ui_check_next = 0.0
+        self._push_state(force=True)
+        return True, info["label"]
 
     # ------------------------------------------------------------------ startup / app lifecycle
     def startup_launch(self) -> None:
@@ -1246,9 +1306,11 @@ class Manager:
             "manual_port": manual_port,
             "ever_attached": bool(getattr(self, "ever_attached", False)),
         }
+        state["route"] = netfix.route_info()
         state["settings"] = {
             "show_pill": self._show_pill_enabled(),
             "launch_app_on_start": bool(self.store.get_setting("launch_app_on_start", True)),
+            "upstream_proxy": str(self.store.get_setting("upstream_proxy", "") or ""),
         }
         state["login"] = {
             "active": bool(busy.get("kind") == "login"),

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import sys
 import tempfile
 import threading
@@ -583,6 +584,39 @@ def test_network_errors() -> None:
     check("html stripped from generic 403", "<html" not in s and "403" in s and "VPN" in s)
     check("timeout concise", manager_mod._short_error(requests.exceptions.ReadTimeout("x")) == "таймаут сети")
     check("expired concise", manager_mod._short_error(upstream.TokenExpired("x")) == "токен истёк")
+    region_body = '{"error":{"code":"unsupported_country_region_territory","message":"Country, region, or territory not supported"}}'
+    check("region body detected", upstream._is_region_block_text(region_body))
+    check("region body not false positive", not upstream._is_region_block_text("plain upstream 500"))
+    region_msg = manager_mod._short_error(upstream.RegionBlocked("OpenAI не поддерживает регион выхода"))
+    check("region error is concise", "регион" in region_msg and "VPN" in region_msg and len(region_msg) < 90)
+    region_raw = manager_mod._short_error(upstream.UpstreamError(region_body))
+    check("region code in generic error still mapped", "регион" in region_raw and "unsupported_country" not in region_raw)
+
+    # fetch_usage maps the OpenAI JSON body to RegionBlocked, not a generic HTTP error
+    old_req = upstream._request_proxies
+    old_cli = upstream.cli_version
+    old_get = upstream.requests.get
+
+    class FakeResp:
+        status_code = 403
+        headers = {"content-type": "application/json"}
+        text = region_body
+
+    try:
+        upstream._request_proxies = lambda: None
+        upstream.cli_version = lambda: "0.0.0"
+        upstream.requests.get = lambda *a, **k: FakeResp()
+        auth = synth_auth("acct-r", "r@example.com")
+        raised = None
+        try:
+            upstream.fetch_usage(auth, proxies={}, attempts=1)
+        except Exception as e:
+            raised = e
+        check("region 403 raises RegionBlocked", isinstance(raised, upstream.RegionBlocked), repr(raised))
+    finally:
+        upstream._request_proxies = old_req
+        upstream.cli_version = old_cli
+        upstream.requests.get = old_get
 
     class NetUsage:
         net_down = True
@@ -671,6 +705,43 @@ def test_tray_and_port() -> None:
     check("ui reset position exported", "__codexSwitcherResetPos" in (common.APP_DIR / "switcher_ui.js").read_text(encoding="utf-8"))
 
 
+def test_netfix_route() -> None:
+    from app import netfix
+
+    check("proxy url normalized", netfix.normalize_proxy_url("127.0.0.1:10809") == "http://127.0.0.1:10809")
+    check("proxy url keeps credentials", netfix.normalize_proxy_url("socks5://u:p@127.0.0.1:1080") == "socks5://u:p@127.0.0.1:1080")
+    scheme, host, port, user, pwd = netfix._parse_proxy_parts("socks5://u:p@127.0.0.1:1080")
+    check("proxy parts parse credentials", (scheme, host, port, user, pwd) == ("socks5", "127.0.0.1", 1080, "u", "p"))
+    check("proxy url rejects unknown scheme", netfix.normalize_proxy_url("ftp://127.0.0.1:21") is None)
+    check("proxy url rejects missing port", netfix.normalize_proxy_url("http://127.0.0.1") is None)
+    check("off values detected", netfix.is_off_value("OFF") and netfix.is_off_value("direct") and not netfix.is_off_value(""))
+    old_env = os.environ.pop("CODEX_SWITCHER_UPSTREAM_PROXY", None)
+    old_sys = netfix._read_system_proxy_url
+    try:
+        netfix._read_system_proxy_url = lambda: None
+        netfix.set_upstream_preference("off")
+        check("forced direct route", netfix.upstream_proxy() is None and netfix.route_info()["mode"] == "direct")
+        netfix.set_upstream_preference("http://127.0.0.1:10809")
+        info = netfix.route_info()
+        check("explicit upstream route", netfix.upstream_proxy() == "http://127.0.0.1:10809" and info["mode"] == "upstream" and "10809" in info["label"])
+        netfix.set_upstream_preference("")
+        check("auto route resets preference", netfix.get_upstream_preference() == "")
+        netfix._read_system_proxy_url = lambda: "http://127.0.0.1:10809"
+        check("auto route prefers system proxy", netfix.upstream_proxy() == "http://127.0.0.1:10809")
+        netfix._read_system_proxy_url = lambda: None
+        check("auto route falls back to direct", netfix.upstream_proxy() is None)
+        os.environ["CODEX_SWITCHER_UPSTREAM_PROXY"] = "socks5://127.0.0.1:1080"
+        check("env upstream override wins", netfix.upstream_proxy() == "socks5://127.0.0.1:1080")
+        os.environ["CODEX_SWITCHER_UPSTREAM_PROXY"] = "off"
+        check("env upstream off forces direct", netfix.upstream_proxy() is None)
+    finally:
+        netfix._read_system_proxy_url = old_sys
+        netfix.set_upstream_preference("")
+        os.environ.pop("CODEX_SWITCHER_UPSTREAM_PROXY", None)
+        if old_env is not None:
+            os.environ["CODEX_SWITCHER_UPSTREAM_PROXY"] = old_env
+
+
 def test_gui_state() -> None:
     from app import common, gui as gui_mod, tray as tray_mod
 
@@ -685,7 +756,25 @@ def test_gui_state() -> None:
     check("gui state connection block", set(gs["connection"]) >= {"attached", "app_running", "port", "manual_port", "ever_attached"})
     check("gui state settings block", gs["settings"]["show_pill"] is True and "launch_app_on_start" in gs["settings"])
     check("gui state login block", gs["login"] == {"active": False, "url": None})
+    check("gui state route block", "route" in gs and "label" in gs["route"] and "mode" in gs["route"])
     check("gui state keeps accounts", gs["count"] == 2 and gs["profiles"][0]["email"] == "a@example.com")
+
+    old_route_env = os.environ.pop("CODEX_SWITCHER_UPSTREAM_PROXY", None)
+    try:
+        route_ok, route_label = m.set_upstream_proxy("http://127.0.0.1:10809")
+        check("route setting applied", route_ok and "10809" in route_label and st.get_setting("upstream_proxy") == "http://127.0.0.1:10809")
+        check("route visible in gui state", m.gui_state()["settings"]["upstream_proxy"] == "http://127.0.0.1:10809" and "10809" in m.gui_state()["route"]["label"])
+        bad_route_ok, bad_route_msg = m.set_upstream_proxy("ftp://nope")
+        check("route rejects invalid url", bad_route_ok is False and "прокси" in bad_route_msg.lower())
+        check("invalid route keeps previous", st.get_setting("upstream_proxy") == "http://127.0.0.1:10809")
+        off_ok, off_label = m.set_upstream_proxy("off")
+        check("route off applies direct", off_ok and m.gui_state()["route"]["mode"] == "direct" and st.get_setting("upstream_proxy") == "off")
+        auto_ok, _ = m.set_upstream_proxy("")
+        check("route auto resets", auto_ok and st.get_setting("upstream_proxy") == "")
+    finally:
+        m.set_upstream_proxy("")
+        if old_route_env is not None:
+            os.environ["CODEX_SWITCHER_UPSTREAM_PROXY"] = old_route_env
 
     m.set_show_pill(False)
     check("show_pill off persisted", st.get_setting("show_pill") is False and m.gui_state()["settings"]["show_pill"] is False)
@@ -708,7 +797,14 @@ def test_gui_state() -> None:
 
     html = (common.APP_DIR / "gui.html").read_text(encoding="utf-8")
     check("gui html present and wired", "pywebview.api" in html and "set_show_pill" in html and "set_cdp_port" in html)
-    check("gui module api methods", all(hasattr(gui_mod.GuiApi, n) for n in ("get_state", "switch", "add_account", "set_show_pill", "set_startup", "set_cdp_port", "quit_app")))
+    check("gui html route controls", all(x in html for x in ("routeMode", "routeHint", "set_upstream_proxy", "btnRouteApply")))
+    check(
+        "gui module api methods",
+        all(
+            hasattr(gui_mod.GuiApi, n)
+            for n in ("get_state", "switch", "add_account", "set_show_pill", "set_upstream_proxy", "set_startup", "set_cdp_port", "quit_app")
+        ),
+    )
     check("gui html path exists", gui_mod.GUI_HTML_PATH.exists())
     check("ui destroy hook exported", "__codexSwitcherDestroy" in (common.APP_DIR / "switcher_ui.js").read_text(encoding="utf-8"))
     check("tray window items exist", hasattr(tray_mod, "ID_SHOW_WINDOW") and hasattr(tray_mod, "ID_PILL"))
@@ -743,6 +839,7 @@ def main() -> int:
         test_expired_guard,
         test_login_error_path,
         test_network_errors,
+        test_netfix_route,
         test_reconcile,
         test_tray_and_port,
         test_gui_state,

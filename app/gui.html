@@ -345,6 +345,21 @@
       <input type="checkbox" class="switch" id="swStartup">
     </div>
     <div class="srow-col srow">
+      <div class="srow-title">Маршрут сети</div>
+      <div class="srow-hint" id="routeHint">Проверяю маршрут…</div>
+      <div class="port-row">
+        <select class="port-input" id="routeMode">
+          <option value="auto">Авто: VPN/прокси, иначе обход DPI</option>
+          <option value="off">Только обход DPI (без VPN)</option>
+          <option value="custom">Свой прокси</option>
+        </select>
+        <button class="btn small primary" id="btnRouteApply">Применить</button>
+      </div>
+      <div class="port-row" id="routeCustomRow" style="display:none">
+        <input class="port-input" id="routeInput" placeholder="http://127.0.0.1:10809 или socks5://user:pass@host:port" autocomplete="off" spellcheck="false">
+      </div>
+    </div>
+    <div class="srow-col srow">
       <div class="srow-title">Порт отладки CDP</div>
       <div class="srow-hint" id="portHint">Авто — свободный порт подбирается сам. Смена порта перезапускает Codex.</div>
       <div class="port-row">
@@ -547,6 +562,14 @@
     $('swAuto').checked = !!state.auto_switch;
     $('swPill').checked = !!s.show_pill;
     $('swStartup').checked = !!s.startup;
+    var up = String(s.upstream_proxy || '');
+    var lowUp = up.toLowerCase();
+    var routeMode = !up ? 'auto' : ((lowUp === 'off' || lowUp === 'none' || lowUp === 'direct') ? 'off' : 'custom');
+    $('routeMode').value = routeMode;
+    $('routeCustomRow').style.display = routeMode === 'custom' ? '' : 'none';
+    if (routeMode === 'custom' && document.activeElement !== $('routeInput')) $('routeInput').value = up;
+    var r = state.route || {};
+    $('routeHint').textContent = 'Сейчас: ' + (r.label || 'неизвестно') + '. Обход DPI не меняет страну IP — OpenAI может ответить «регион не поддерживается».';
     var hint = 'Сейчас: порт ' + (c.port || '—') + (c.manual_port ? ' (вручную)' : ' (авто)') + '. Смена порта перезапускает Codex.';
     $('portHint').textContent = hint;
     if (!portFocused) {
@@ -677,6 +700,18 @@
         if (res && res.ok === false) showToast(res.message || 'Не удалось изменить автозагрузку', 'error');
         refresh();
       }).catch(function () { refresh(); });
+    });
+
+    $('routeMode').addEventListener('change', function () {
+      var custom = $('routeMode').value === 'custom';
+      $('routeCustomRow').style.display = custom ? '' : 'none';
+      if (custom) $('routeInput').focus();
+    });
+    $('btnRouteApply').addEventListener('click', function () {
+      var mode = $('routeMode').value;
+      var value = mode === 'off' ? 'off' : (mode === 'custom' ? ($('routeInput').value || '').trim() : '');
+      if (mode === 'custom' && !value) { showToast('Введите адрес прокси', 'warn'); return; }
+      act('set_upstream_proxy', value);
     });
 
     $('portInput').addEventListener('focus', function () { portFocused = true; });

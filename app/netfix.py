@@ -1,6 +1,14 @@
 # Language: Python 3.9+, file: app/netfix.py, target: Windows 11
-# Local no-VPN bypass for OpenAI domains: DNS over raw UDP (ignores the polluted hosts file)
-# + HTTP CONNECT proxy that fragments the TLS ClientHello so DPI cannot match the SNI.
+# Local route manager for OpenAI domains:
+#   * optional upstream chain (Windows system proxy / HTTP(S)_PROXY / SOCKS5 / manual override)
+#   * raw UDP DNS (ignores a polluted hosts file) + direct TCP with fragmented TLS ClientHello
+#     as a DPI-only fallback when no upstream proxy is configured.
+#
+# The local HTTP CONNECT proxy is the single endpoint handed to Codex, login browsers and our
+# own HTTP client. It decides per connection whether to tunnel through the user's VPN/proxy
+# (giving a supported egress country) or to dial directly with ClientHello fragmentation.
+# Without an upstream (no VPN/proxy) OpenAI still rejects the home IP by region; DPI bypass
+# alone cannot change the egress country.
 
 from __future__ import annotations
 
@@ -15,11 +23,13 @@ import threading
 import time
 from pathlib import Path
 from typing import Optional
+from urllib.parse import urlsplit
 
 from .common import TMP_DIR, ensure_dirs, log
 
 DNS_SERVERS = ("1.1.1.1", "8.8.8.8")
 _LOCAL_NAMES = {"localhost", "127.0.0.1", "::1"}
+_OFF_VALUES = {"off", "none", "direct", "disable", "disabled", "0", "false", "no"}
 
 
 # --------------------------------------------------------------------------- raw DNS (bypasses hosts)
@@ -110,6 +120,199 @@ def resolve_host(host: str, timeout: float = 2.0) -> list[str]:
     return ips
 
 
+# --------------------------------------------------------------------------- upstream proxy chain
+
+
+def _normalize_proxy_url(raw: Optional[str]) -> Optional[str]:
+    if not raw:
+        return None
+    raw = str(raw).strip()
+    if not raw:
+        return None
+    if "://" not in raw:
+        raw = "http://" + raw
+    try:
+        u = urlsplit(raw)
+        scheme = (u.scheme or "").lower()
+        if scheme not in ("http", "https", "socks5", "socks5h"):
+            return None
+        if not u.hostname or not u.port:
+            return None
+        host = u.hostname
+        if ":" in host and not host.startswith("["):
+            host = "[" + host + "]"
+        auth = ""
+        if u.username is not None:
+            from urllib.parse import quote, unquote
+
+            user = quote(unquote(u.username), safe="")
+            pwd = quote(unquote(u.password or ""), safe="") if u.password is not None else ""
+            auth = f"{user}:{pwd}@" if u.password is not None else f"{user}@"
+        return f"{scheme}://{auth}{host}:{u.port}"
+    except Exception:
+        return None
+
+
+def normalize_proxy_url(raw: Optional[str]) -> Optional[str]:
+    """Public validator used by the GUI/settings path; returns a canonical URL or None."""
+    return _normalize_proxy_url(raw)
+
+
+def is_off_value(raw: Optional[str]) -> bool:
+    return str(raw or "").strip().lower() in _OFF_VALUES
+
+
+def _parse_proxy_url(url: str) -> tuple[str, str, int]:
+    scheme, host, port, _user, _pwd = _parse_proxy_parts(url)
+    return scheme, host, port
+
+
+def _parse_proxy_parts(url: str) -> tuple[str, str, int, Optional[str], Optional[str]]:
+    from urllib.parse import unquote
+
+    u = urlsplit(url if "://" in url else "http://" + url)
+    scheme = (u.scheme or "http").lower()
+    host = (u.hostname or "127.0.0.1").strip("[]")
+    port = int(u.port or (1080 if scheme.startswith("socks") else 8080))
+    user = unquote(u.username) if u.username is not None else None
+    pwd = unquote(u.password) if u.password is not None else None
+    return scheme, host, port, user, pwd
+
+
+def _read_system_proxy_url() -> Optional[str]:
+    """Windows WinINET proxy (what the user enabled in Settings / VPN client)."""
+    try:
+        import winreg
+
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Internet Settings") as k:
+            enabled, _ = winreg.QueryValueEx(k, "ProxyEnable")
+            if not enabled:
+                return None
+            server, _ = winreg.QueryValueEx(k, "ProxyServer")
+            server = str(server or "").strip()
+            if not server:
+                return None
+            if "=" in server:
+                parts: dict[str, str] = {}
+                for chunk in server.split(";"):
+                    if "=" in chunk:
+                        proto, addr = chunk.split("=", 1)
+                        parts[proto.strip().lower()] = addr.strip()
+                addr = parts.get("https") or parts.get("http") or parts.get("socks") or next(iter(parts.values()), "")
+            else:
+                addr = server
+            return _normalize_proxy_url(addr)
+    except Exception:
+        return None
+
+
+def _env_proxy_url() -> Optional[str]:
+    for key in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"):
+        val = os.environ.get(key)
+        if not val:
+            continue
+        url = _normalize_proxy_url(val)
+        if url and not _is_self_proxy(url):
+            return url
+    return None
+
+
+def _is_self_proxy(url: Optional[str]) -> bool:
+    if not url or _proxy is None:
+        return False
+    try:
+        _scheme, host, port = _parse_proxy_url(url)
+        return port == _proxy.port and host.lower() in ("127.0.0.1", "localhost", "::1")
+    except Exception:
+        return False
+
+
+_upstream_lock = threading.Lock()
+_upstream_pref: Optional[str] = None  # None = auto, "" = force direct, url = explicit proxy
+
+
+def set_upstream_preference(raw: Optional[str]) -> None:
+    """None/empty = auto (system proxy, then env proxy); 'off'/'direct' = DPI bypass only; URL = explicit proxy."""
+    global _upstream_pref
+    text = str(raw or "").strip()
+    if not text:
+        with _upstream_lock:
+            _upstream_pref = None
+        return
+    if text.lower() in _OFF_VALUES:
+        with _upstream_lock:
+            _upstream_pref = ""
+        return
+    norm = _normalize_proxy_url(text)
+    with _upstream_lock:
+        _upstream_pref = norm  # invalid value falls back to auto
+
+
+def get_upstream_preference() -> str:
+    with _upstream_lock:
+        return _upstream_pref or ""
+
+
+def upstream_proxy() -> Optional[str]:
+    """Return the current upstream proxy URL (VPN/system proxy) or None for direct DPI bypass."""
+    env_raw = os.environ.get("CODEX_SWITCHER_UPSTREAM_PROXY")
+    if env_raw is not None and str(env_raw).strip() != "":
+        val = str(env_raw).strip()
+        if val.lower() in _OFF_VALUES:
+            return None
+        norm = _normalize_proxy_url(val)
+        if norm:
+            return norm
+    with _upstream_lock:
+        pref = _upstream_pref
+    if pref == "":
+        return None
+    if pref:
+        return pref
+    for url in (_read_system_proxy_url(), _env_proxy_url()):
+        if url and not _is_self_proxy(url):
+            return url
+    return None
+
+
+def route_info() -> dict[str, str]:
+    """Human-readable description of the current egress route (for GUI / logs / diagnostics)."""
+    up = upstream_proxy()
+    local = _proxy.url if (_proxy is not None and _proxy.is_alive()) else ""
+    if up:
+        _scheme, host, port = _parse_proxy_url(up)
+        return {
+            "mode": "upstream",
+            "upstream": up,
+            "local": local,
+            "label": f"VPN/прокси {host}:{port}",
+        }
+    return {
+        "mode": "direct",
+        "upstream": "",
+        "local": local,
+        "label": "локальный обход DPI (VPN/прокси не найден)",
+    }
+
+
+_log_lock = threading.Lock()
+_log_times: dict[str, float] = {}
+
+
+def _log_throttled(key: str, msg: str, interval: float = 20.0) -> None:
+    now = time.time()
+    with _log_lock:
+        if now - _log_times.get(key, 0.0) < interval:
+            return
+        _log_times[key] = now
+        if len(_log_times) > 512:
+            _log_times.clear()
+    try:
+        log(msg)
+    except Exception:
+        pass
+
+
 # --------------------------------------------------------------------------- TLS ClientHello fragmentation
 
 
@@ -132,7 +335,20 @@ def _send_fragmented(upstream: socket.socket, data: bytes) -> None:
 def _recv_exact(sock: socket.socket, need: int, initial: bytes = b"") -> bytes:
     buf = bytearray(initial)
     while len(buf) < need:
-        chunk = sock.recv(need - len(buf))
+        try:
+            chunk = sock.recv(need - len(buf))
+        except socket.timeout:
+            break
+        if not chunk:
+            break
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def _recv_until(sock: socket.socket, marker: bytes, limit: int = 65536) -> bytes:
+    buf = bytearray()
+    while marker not in buf and len(buf) < limit:
+        chunk = sock.recv(4096)
         if not chunk:
             break
         buf.extend(chunk)
@@ -201,6 +417,147 @@ def _relay_tls(client: socket.socket, upstream: socket.socket, initial: bytes) -
         return
 
 
+# --------------------------------------------------------------------------- upstream tunnel builders
+
+
+def _socks5_tunnel(
+    proxy_host: str,
+    proxy_port: int,
+    host: str,
+    port: int,
+    timeout: float,
+    user: Optional[str] = None,
+    password: Optional[str] = None,
+) -> socket.socket:
+    s = socket.create_connection((proxy_host, proxy_port), timeout=timeout)
+    try:
+        s.settimeout(timeout)
+        methods = b"\x02\x00" if user is not None else b"\x00"
+        s.sendall(b"\x05" + bytes([len(methods)]) + methods)
+        rep = _recv_exact(s, 2)
+        if len(rep) < 2 or rep[0] != 5:
+            raise OSError("SOCKS5 bad greeting")
+        if rep[1] == 0x02:
+            if user is None:
+                raise OSError("SOCKS5 requires authentication (use socks5://user:pass@host:port)")
+            ub = user.encode("utf-8")[:255]
+            pb = (password or "").encode("utf-8")[:255]
+            s.sendall(b"\x01" + bytes([len(ub)]) + ub + bytes([len(pb)]) + pb)
+            ar = _recv_exact(s, 2)
+            if len(ar) < 2 or ar[1] != 0:
+                raise OSError("SOCKS5 authentication failed")
+        elif rep[1] != 0x00:
+            raise OSError("SOCKS5 method rejected")
+        try:
+            addr = b"\x01" + socket.inet_aton(host)
+        except OSError:
+            hb = host.encode("idna")[:255]
+            addr = b"\x03" + bytes([len(hb)]) + hb
+        s.sendall(b"\x05\x01\x00" + addr + struct.pack(">H", port))
+        head = _recv_exact(s, 4)
+        if len(head) < 4 or head[0] != 5 or head[1] != 0:
+            code = head[1] if len(head) > 1 else "?"
+            raise OSError(f"SOCKS5 connect failed ({code})")
+        atyp = head[3]
+        if atyp == 1:
+            _recv_exact(s, 6)
+        elif atyp == 4:
+            _recv_exact(s, 18)
+        elif atyp == 3:
+            ln = _recv_exact(s, 1)
+            if not ln:
+                raise OSError("SOCKS5 short reply")
+            _recv_exact(s, ln[0] + 2)
+        else:
+            raise OSError("SOCKS5 bad address type")
+        s.settimeout(None)
+        return s
+    except Exception:
+        try:
+            s.close()
+        except OSError:
+            pass
+        raise
+
+
+def _http_proxy_tunnel(
+    proxy_host: str,
+    proxy_port: int,
+    host: str,
+    port: int,
+    timeout: float,
+    user: Optional[str] = None,
+    password: Optional[str] = None,
+) -> socket.socket:
+    s = socket.create_connection((proxy_host, proxy_port), timeout=timeout)
+    try:
+        s.settimeout(timeout)
+        target = f"{host}:{port}"
+        req = (
+            f"CONNECT {target} HTTP/1.1\r\n"
+            f"Host: {target}\r\n"
+            "Proxy-Connection: Keep-Alive\r\n"
+        )
+        if user is not None:
+            import base64
+
+            token = base64.b64encode(f"{user}:{password or ''}".encode("utf-8")).decode("ascii")
+            req += f"Proxy-Authorization: Basic {token}\r\n"
+        req += "\r\n"
+        s.sendall(req.encode("latin-1", "replace"))
+        head = _recv_until(s, b"\r\n\r\n")
+        first = head.split(b"\r\n", 1)[0].decode("latin-1", "replace").strip()
+        parts = first.split()
+        if len(parts) < 2 or parts[1] != "200":
+            raise OSError(f"upstream CONNECT rejected: {first[:80] or 'no response'}")
+        s.settimeout(None)
+        return s
+    except Exception:
+        try:
+            s.close()
+        except OSError:
+            pass
+        raise
+
+
+def _direct_connect(host: str, port: int, timeout: float = 4.0) -> socket.socket:
+    ips = resolve_host(host)
+    if not ips:
+        raise OSError(f"DNS: {host} not resolved")
+    last_err: Optional[Exception] = None
+    for ip in ips:
+        try:
+            s = socket.create_connection((ip, port), timeout=timeout)
+            s.settimeout(None)
+            return s
+        except Exception as e:
+            last_err = e
+    raise OSError(f"connect {host}:{port} failed: {last_err}")
+
+
+def _open_target(host: str, port: int, timeout: float = 6.0) -> tuple[socket.socket, str]:
+    """Connect to host:port through the configured upstream proxy, else directly (DPI bypass)."""
+    host = host.strip("[]")
+    if host.lower() in _LOCAL_NAMES:
+        return _direct_connect("127.0.0.1", port, timeout=timeout), "local"
+    up = upstream_proxy()
+    if up:
+        scheme, phost, pport, puser, ppwd = _parse_proxy_parts(up)
+        try:
+            if scheme.startswith("socks"):
+                return _socks5_tunnel(phost, pport, host, port, timeout, puser, ppwd), "upstream:" + up
+            return _http_proxy_tunnel(phost, pport, host, port, timeout, puser, ppwd), "upstream:" + up
+        except Exception as e:
+            # A stale system proxy setting (VPN app closed, registry not reset) must not break
+            # direct/TUN connectivity; keep the old direct DPI-bypass fallback.
+            safe_up = up.split("@")[-1]
+            _log_throttled(
+                "upstream-fail:" + safe_up,
+                f"netfix: upstream {safe_up} unavailable for {host}:{port} ({e}); fallback to direct DPI bypass",
+            )
+    return _direct_connect(host, port, timeout=timeout), "direct"
+
+
 # --------------------------------------------------------------------------- HTTP CONNECT proxy
 
 
@@ -215,6 +572,8 @@ class BypassProxy(threading.Thread):
         self.port = int(self._srv.getsockname()[1])
         self._stop = threading.Event()
         self.connections = 0
+        self.upstream_connections = 0
+        self.direct_connections = 0
 
     @property
     def url(self) -> str:
@@ -260,40 +619,43 @@ class BypassProxy(threading.Thread):
             if method == "CONNECT":
                 if ":" in target:
                     host, port_s = target.rsplit(":", 1)
-                    port = int(port_s)
+                    try:
+                        port = int(port_s)
+                    except ValueError:
+                        port = 443
                 else:
                     host, port = target, 443
                 host = host.strip("[]")
-                ips = resolve_host(host)
-                if not ips:
-                    client.sendall(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
-                    return
-                last_err: Optional[Exception] = None
-                for ip in ips:
+                try:
+                    upstream, route = _open_target(host, port)
+                except Exception as e:
+                    _log_throttled(f"connect-fail:{host}:{port}", f"netfix: CONNECT {host}:{port} failed: {e}")
                     try:
-                        upstream = socket.create_connection((ip, port), timeout=5.0)
-                        break
-                    except Exception as e:
-                        last_err = e
-                        upstream = None
-                if upstream is None:
-                    log(f"netfix: CONNECT {host}:{port} failed: {last_err}")
-                    client.sendall(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+                        client.sendall(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+                    except OSError:
+                        pass
                     return
+                if route.startswith("upstream"):
+                    self.upstream_connections += 1
+                elif route == "direct":
+                    self.direct_connections += 1
                 client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                 _relay_tls(client, upstream, rest)
             else:
                 # Plain HTTP via proxy: rewrite absolute URI to origin-form and splice.
-                from urllib.parse import urlsplit
                 u = urlsplit(target)
                 host = u.hostname or ""
                 port = u.port or 80
                 path = (u.path or "/") + (("?" + u.query) if u.query else "")
-                ips = resolve_host(host)
-                if not ips:
-                    client.sendall(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+                try:
+                    upstream, _route = _open_target(host, port)
+                except Exception as e:
+                    _log_throttled(f"http-fail:{host}:{port}", f"netfix: HTTP {host}:{port} failed: {e}")
+                    try:
+                        client.sendall(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+                    except OSError:
+                        pass
                     return
-                upstream = socket.create_connection((ips[0], port), timeout=5.0)
                 new_lines = [f"{parts[0]} {path} {parts[2] if len(parts) > 2 else 'HTTP/1.1'}".encode("latin-1", "replace")]
                 new_lines.extend(lines[1:])
                 upstream.sendall(b"\r\n".join(new_lines) + b"\r\n\r\n" + rest)
@@ -301,10 +663,10 @@ class BypassProxy(threading.Thread):
                 upstream.settimeout(None)
                 _bridge(client, upstream)
         except Exception as e:
-            try:
-                log(f"netfix: proxy error: {type(e).__name__}: {e}")
-            except Exception:
-                pass
+            _log_throttled(
+                "proxy-error:" + type(e).__name__,
+                f"netfix: proxy error: {type(e).__name__}: {e}",
+            )
         finally:
             for s in (client, upstream):
                 if s is not None:
@@ -324,7 +686,8 @@ def ensure_proxy() -> BypassProxy:
         if _proxy is None or not _proxy.is_alive():
             _proxy = BypassProxy()
             _proxy.start()
-            log(f"netfix: local bypass proxy on {_proxy.url}")
+            info = route_info()
+            log(f"netfix: local bypass proxy on {_proxy.url}; route -> {info['label']}")
         return _proxy
 
 
@@ -363,7 +726,7 @@ def request_proxies() -> Optional[dict[str, str]]:
 
 
 def open_login_browser(url: str) -> bool:
-    """Open the OAuth URL in Edge/Chrome forced through the fragmenting proxy."""
+    """Open the OAuth URL in Edge/Chrome forced through the local fragmenting proxy."""
     proxy = ensure_proxy()
     profile = TMP_DIR / "login-browser"
     try:
@@ -400,7 +763,7 @@ def open_login_browser(url: str) -> bool:
                 close_fds=True,
                 creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
             )
-            log(f"netfix: opened login page in {Path(cand).name} via {proxy.url}")
+            log(f"netfix: opened login page in {Path(cand).name} via {proxy.url} (route: {route_info()['label']})")
             return True
         except Exception as e:
             log(f"netfix: browser launch failed: {e}")

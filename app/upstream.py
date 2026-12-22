@@ -76,6 +76,15 @@ class AccessBlocked(UpstreamError):
     """Cloudflare / HTML 403 page: chatgpt.com refuses direct access from this network."""
 
 
+class RegionBlocked(UpstreamError):
+    """OpenAI rejects the egress country (unsupported_country_region_territory)."""
+
+
+def _is_region_block_text(text: str) -> bool:
+    low = (text or "").lower()
+    return "unsupported_country_region_territory" in low or ("request_forbidden" in low and "country" in low)
+
+
 # --------------------------------------------------------------------------- network
 
 
@@ -221,16 +230,21 @@ def fetch_usage(
     if r is None:
         assert last_exc is not None
         raise NetworkError(f"сеть: {type(last_exc).__name__}: {str(last_exc)[:120]}") from last_exc
-    if r.status_code == 401:
-        raise Unauthorized("401 Unauthorized")
-    if r.status_code == 403:
-        ctype = (r.headers.get("content-type") or "").lower()
-        low = (r.text or "")[:800].lower()
-        if "text/html" in ctype or "<html" in low or "cloudflare" in low:
-            raise AccessBlocked("HTTP 403: chatgpt.com блокирует прямой доступ (Cloudflare) — нужен VPN/прокси")
-        raise UpstreamError(f"HTTP 403: {(r.text or '')[:100].replace(chr(10), ' ')}")
     if r.status_code != 200:
-        raise UpstreamError(f"HTTP {r.status_code}: {(r.text or '')[:100].replace(chr(10), ' ')}")
+        body_head = (r.text or "")[:1500]
+        if _is_region_block_text(body_head):
+            raise RegionBlocked(
+                "OpenAI не поддерживает регион выхода (unsupported_country_region_territory) — включите VPN/прокси"
+            )
+        if r.status_code == 401:
+            raise Unauthorized("401 Unauthorized")
+        if r.status_code == 403:
+            ctype = (r.headers.get("content-type") or "").lower()
+            low = body_head.lower()
+            if "text/html" in ctype or "<html" in low or "cloudflare" in low:
+                raise AccessBlocked("HTTP 403: chatgpt.com блокирует прямой доступ (Cloudflare) — нужен VPN/прокси")
+            raise UpstreamError(f"HTTP 403: {body_head[:160].replace(chr(10), ' ')}")
+        raise UpstreamError(f"HTTP {r.status_code}: {body_head[:100].replace(chr(10), ' ')}")
     try:
         data = r.json()
     except Exception as e:
@@ -531,7 +545,12 @@ def _refresh_via_http(auth: dict[str, Any], timeout: float = 25.0) -> dict[str, 
     except Exception as e:
         raise UpstreamError(f"сеть refresh: {type(e).__name__}: {str(e)[:120]}") from e
     if r.status_code != 200:
-        raise UpstreamError(f"refresh HTTP {r.status_code}: {r.text[:160].replace(chr(10), ' ')}")
+        body = (r.text or "")[:300]
+        if _is_region_block_text(body):
+            raise RegionBlocked(
+                "refresh: OpenAI не поддерживает регион выхода (unsupported_country_region_territory) — включите VPN/прокси"
+            )
+        raise UpstreamError(f"refresh HTTP {r.status_code}: {body[:160].replace(chr(10), ' ')}")
     try:
         body = r.json()
     except Exception as e:
