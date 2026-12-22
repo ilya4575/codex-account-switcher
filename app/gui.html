@@ -1,0 +1,683 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Codex Account Switcher</title>
+<style>
+  :root {
+    --bg1: #f8fafc;
+    --bg2: #eef2f9;
+    --card: #ffffff;
+    --text: #0f172a;
+    --muted: #64748b;
+    --muted2: #94a3b8;
+    --line: rgba(15, 23, 42, 0.09);
+    --line2: rgba(15, 23, 42, 0.14);
+    --blue: #2563eb;
+    --sky: #0ea5e9;
+    --green: #16a34a;
+    --amber: #d97706;
+    --red: #dc2626;
+    --shadow: 0 8px 26px rgba(15, 23, 42, 0.08), 0 1px 3px rgba(15, 23, 42, 0.05);
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    margin: 0;
+    font-family: 'Segoe UI Variable Text', 'Segoe UI', system-ui, -apple-system, sans-serif;
+    font-size: 13px;
+    line-height: 1.4;
+    color: var(--text);
+    background:
+      radial-gradient(900px 420px at 0% -10%, #dbeafe 0%, rgba(219, 234, 254, 0) 62%),
+      linear-gradient(180deg, var(--bg1) 0%, var(--bg2) 100%);
+    -webkit-font-smoothing: antialiased;
+    user-select: none;
+    overflow-x: hidden;
+  }
+  input, button { font: inherit; color: inherit; }
+  button { cursor: pointer; }
+  button:disabled { cursor: default; opacity: 0.55; }
+
+  .app { max-width: 620px; margin: 0 auto; padding: 18px 18px 22px; display: flex; flex-direction: column; gap: 12px; }
+
+  /* header */
+  .top { display: flex; align-items: center; gap: 12px; padding: 2px 2px 0; }
+  .logo {
+    width: 44px; height: 44px; border-radius: 13px; flex: none;
+    display: flex; align-items: center; justify-content: center;
+    background: linear-gradient(140deg, #2563eb 0%, #0ea5e9 100%);
+    box-shadow: 0 8px 18px rgba(37, 99, 235, 0.32), inset 0 1px 0 rgba(255, 255, 255, 0.3);
+    color: #fff;
+  }
+  .brand-text { min-width: 0; flex: 1; }
+  .title { font-size: 16.5px; font-weight: 700; letter-spacing: -0.015em; }
+  .sub { font-size: 11.5px; color: var(--muted); margin-top: 1px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .chip {
+    display: inline-flex; align-items: center; gap: 6px; flex: none;
+    height: 28px; padding: 0 11px; border-radius: 999px;
+    font-size: 11.5px; font-weight: 650; white-space: nowrap;
+    border: 1px solid var(--line);
+    background: #fff; color: var(--muted);
+  }
+  .chip::before { content: ''; width: 7px; height: 7px; border-radius: 50%; background: var(--muted2); }
+  .chip.on { color: #166534; background: #f0fdf4; border-color: #bbf7d0; }
+  .chip.on::before { background: #22c55e; box-shadow: 0 0 0 3px rgba(34, 197, 94, 0.18); }
+  .chip.wait { color: #92400e; background: #fffbeb; border-color: #fde68a; }
+  .chip.wait::before { background: #f59e0b; animation: pulse 1s ease-in-out infinite; }
+  .chip.off { color: #475569; }
+  @keyframes pulse { 50% { opacity: 0.35; } }
+
+  /* banners */
+  .banner {
+    display: flex; align-items: center; gap: 11px;
+    padding: 11px 13px; border-radius: 14px;
+    border: 1px solid rgba(37, 99, 235, 0.18);
+    background: linear-gradient(180deg, #eff6ff 0%, #ffffff 100%);
+    box-shadow: 0 4px 14px rgba(37, 99, 235, 0.07);
+  }
+  .banner.hidden { display: none; }
+  .banner.login { border-color: rgba(245, 158, 11, 0.35); background: linear-gradient(180deg, #fffbeb 0%, #ffffff 100%); }
+  .banner-spin {
+    width: 18px; height: 18px; flex: none; border-radius: 50%;
+    border: 2.5px solid rgba(100, 116, 139, 0.25); border-top-color: var(--blue);
+    animation: spin 0.8s linear infinite;
+  }
+  .banner.login .banner-spin { border-top-color: var(--amber); }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .banner-body { flex: 1; min-width: 0; }
+  .banner-title { font-size: 12.5px; font-weight: 650; }
+  .banner-text { font-size: 11.5px; color: var(--muted); margin-top: 1px; word-break: break-word; }
+  .banner-actions { display: flex; gap: 6px; flex: none; }
+
+  /* buttons */
+  .btn {
+    height: 36px; padding: 0 13px; border-radius: 11px;
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    font-size: 12.5px; font-weight: 650; white-space: nowrap;
+    background: #fff; color: var(--text);
+    border: 1px solid var(--line2);
+    box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+    transition: transform 0.12s ease, box-shadow 0.12s ease, background 0.12s ease, border-color 0.12s ease;
+  }
+  .btn:hover:not(:disabled) { transform: translateY(-1px); box-shadow: 0 4px 12px rgba(15, 23, 42, 0.1); border-color: rgba(15, 23, 42, 0.22); }
+  .btn:active:not(:disabled) { transform: translateY(0); }
+  .btn.primary {
+    color: #fff; border-color: transparent;
+    background: linear-gradient(135deg, #2563eb 0%, #0ea5e9 100%);
+    box-shadow: 0 6px 16px rgba(37, 99, 235, 0.28);
+  }
+  .btn.primary:hover:not(:disabled) { box-shadow: 0 8px 20px rgba(37, 99, 235, 0.36); border-color: transparent; }
+  .btn.small { height: 30px; padding: 0 10px; font-size: 11.5px; border-radius: 9px; }
+  .btn.ghost { background: transparent; border-color: transparent; box-shadow: none; color: var(--muted); }
+  .btn.ghost:hover:not(:disabled) { background: rgba(15, 23, 42, 0.05); box-shadow: none; border-color: transparent; color: var(--text); }
+  .btn.danger { color: var(--red); }
+  .btn.danger:hover:not(:disabled) { background: #fef2f2; color: var(--red); }
+  .btn svg { flex: none; }
+  .btn .spin-icon { animation: spin 0.8s linear infinite; }
+
+  .toolbar { display: grid; grid-template-columns: 1.25fr 1fr 1fr; gap: 8px; }
+
+  .section-title {
+    display: flex; align-items: center; gap: 8px;
+    padding: 4px 4px 0;
+    font-size: 11px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted);
+  }
+  .count {
+    font-size: 10.5px; font-weight: 650; letter-spacing: 0; text-transform: none;
+    color: var(--muted); background: rgba(15, 23, 42, 0.06);
+    border-radius: 999px; padding: 1px 8px;
+  }
+
+  /* accounts */
+  .accounts { display: flex; flex-direction: column; gap: 8px; }
+  .account {
+    display: flex; align-items: flex-start; gap: 11px;
+    padding: 11px 12px; border-radius: 15px;
+    background: var(--card);
+    border: 1px solid var(--line);
+    box-shadow: var(--shadow);
+    transition: transform 0.13s ease, box-shadow 0.13s ease, border-color 0.13s ease;
+    cursor: pointer; outline: none;
+  }
+  .account:hover { transform: translateY(-1px); border-color: rgba(37, 99, 235, 0.35); box-shadow: 0 12px 28px rgba(15, 23, 42, 0.11); }
+  .account:focus-visible { border-color: var(--blue); box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.2); }
+  .account.is-active { cursor: default; border-color: rgba(37, 99, 235, 0.45); background: linear-gradient(180deg, #f5f9ff 0%, #ffffff 70%); }
+  .account.is-active:hover { transform: none; box-shadow: var(--shadow); }
+  .account.is-exhausted .avatar { filter: grayscale(0.35); }
+  .avatar {
+    width: 38px; height: 38px; border-radius: 50%; flex: none;
+    display: flex; align-items: center; justify-content: center;
+    color: #fff; font-weight: 700; font-size: 14.5px; letter-spacing: -0.02em;
+    background: linear-gradient(140deg, hsl(var(--h, 220), 72%, 56%), hsl(calc(var(--h, 220) + 32), 74%, 46%));
+    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.28), 0 3px 8px rgba(15, 23, 42, 0.14);
+  }
+  .acc-main { flex: 1; min-width: 0; }
+  .acc-top { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .acc-email { font-size: 13px; font-weight: 650; letter-spacing: -0.005em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
+  .badge {
+    font-size: 10px; font-weight: 700; line-height: 1;
+    padding: 3px 7px; border-radius: 999px; white-space: nowrap;
+  }
+  .badge.active { color: #1d4ed8; background: #dbeafe; }
+  .badge.best { color: #166534; background: #dcfce7; }
+  .badge.exhausted { color: #b91c1c; background: #fee2e2; }
+  .acc-meta { font-size: 11.5px; color: var(--muted); margin-top: 2px; }
+  .acc-go {
+    align-self: center; flex: none; width: 26px; height: 26px; border-radius: 9px;
+    display: flex; align-items: center; justify-content: center;
+    color: var(--muted2); font-size: 14px; transition: background 0.12s ease, color 0.12s ease, transform 0.12s ease;
+  }
+  .account:hover .acc-go { color: var(--blue); background: #eff6ff; transform: translateX(2px); }
+
+  .bars { display: flex; flex-direction: column; gap: 5px; margin-top: 7px; }
+  .bar-row { display: flex; align-items: center; gap: 7px; font-size: 11px; color: var(--muted); }
+  .bar-label { width: 34px; flex: none; font-weight: 600; color: #475569; }
+  .bar { flex: 1; height: 6px; border-radius: 999px; background: rgba(15, 23, 42, 0.08); overflow: hidden; min-width: 40px; }
+  .bar > i { display: block; height: 100%; border-radius: 999px; transition: width 0.3s ease; }
+  .bar > i.ok { background: linear-gradient(90deg, #16a34a, #22c55e); }
+  .bar > i.warn { background: linear-gradient(90deg, #d97706, #f59e0b); }
+  .bar > i.low { background: linear-gradient(90deg, #dc2626, #ef4444); }
+  .bar-val { width: 34px; flex: none; text-align: right; font-weight: 650; color: #334155; font-variant-numeric: tabular-nums; }
+  .bar-reset { flex: none; color: var(--muted2); white-space: nowrap; }
+  .no-usage { margin-top: 5px; font-size: 11.5px; color: var(--muted2); }
+
+  .empty {
+    padding: 22px 16px; border-radius: 15px; text-align: center;
+    border: 1px dashed var(--line2); color: var(--muted); font-size: 12.5px;
+    background: rgba(255, 255, 255, 0.55);
+  }
+
+  /* settings */
+  .card {
+    background: var(--card); border: 1px solid var(--line); border-radius: 15px;
+    box-shadow: var(--shadow); overflow: hidden;
+  }
+  .srow { display: flex; align-items: center; gap: 12px; padding: 11px 14px; border-top: 1px solid var(--line); }
+  .srow:first-child { border-top: 0; }
+  .srow-text { flex: 1; min-width: 0; }
+  .srow-title { font-size: 12.5px; font-weight: 650; }
+  .srow-hint { font-size: 11.5px; color: var(--muted); margin-top: 1px; }
+  .srow-col { display: block; padding: 12px 14px; }
+  .port-row { display: flex; align-items: center; gap: 7px; margin-top: 8px; }
+  .port-input {
+    flex: 1; min-width: 0; height: 32px; padding: 0 10px; border-radius: 9px;
+    border: 1px solid var(--line2); background: #fff; font-size: 12.5px; outline: none;
+    user-select: text; font-variant-numeric: tabular-nums;
+  }
+  .port-input:focus { border-color: var(--blue); box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.16); }
+  .linkrow { display: flex; flex-wrap: wrap; gap: 4px; padding: 8px 8px; border-top: 1px solid var(--line); }
+
+  .switch {
+    appearance: none; -webkit-appearance: none;
+    width: 40px; height: 23px; border-radius: 999px; flex: none; margin: 0;
+    background: #cbd5e1; position: relative; cursor: pointer;
+    transition: background 0.16s ease;
+  }
+  .switch::after {
+    content: ''; position: absolute; top: 3px; left: 3px; width: 17px; height: 17px;
+    border-radius: 50%; background: #fff; box-shadow: 0 1px 3px rgba(15, 23, 42, 0.28);
+    transition: transform 0.16s ease;
+  }
+  .switch:checked { background: linear-gradient(135deg, #2563eb, #0ea5e9); }
+  .switch:checked::after { transform: translateX(17px); }
+  .switch:disabled { opacity: 0.5; cursor: default; }
+
+  .foot { display: flex; align-items: center; gap: 10px; padding: 2px 2px 0; }
+  .foot-hint { flex: 1; font-size: 11px; color: var(--muted2); }
+
+  .toast {
+    position: fixed; left: 50%; bottom: 18px; transform: translate(-50%, 14px);
+    max-width: calc(100vw - 36px); padding: 10px 14px; border-radius: 12px;
+    background: #0f172a; color: #fff; font-size: 12.5px; font-weight: 550;
+    box-shadow: 0 14px 34px rgba(15, 23, 42, 0.28);
+    opacity: 0; pointer-events: none; transition: opacity 0.18s ease, transform 0.18s ease;
+    z-index: 50; text-align: center;
+  }
+  .toast.show { opacity: 1; transform: translate(-50%, 0); }
+  .toast.good { background: #15803d; }
+  .toast.warn { background: #b45309; }
+  .toast.error { background: #b91c1c; }
+</style>
+</head>
+<body>
+<div class="app">
+  <header class="top">
+    <div class="logo" aria-hidden="true">
+      <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M4 8h13"/><path d="M13 4l4 4-4 4"/>
+        <path d="M20 16H7"/><path d="M11 12l-4 4 4 4"/>
+      </svg>
+    </div>
+    <div class="brand-text">
+      <div class="title">Codex Account Switcher</div>
+      <div class="sub" id="connSub">Проверяю подключение…</div>
+    </div>
+    <span class="chip off" id="connChip">Подключение…</span>
+  </header>
+
+  <section class="banner login hidden" id="loginBanner">
+    <div class="banner-spin"></div>
+    <div class="banner-body">
+      <div class="banner-title">Вход через браузер</div>
+      <div class="banner-text" id="loginText">Завершите вход в открытой вкладке браузера.</div>
+    </div>
+    <div class="banner-actions">
+      <button class="btn small" id="btnOpenLogin">Открыть вкладку</button>
+      <button class="btn small ghost" id="btnCancelLogin">Отмена</button>
+    </div>
+  </section>
+
+  <section class="banner hidden" id="busyBanner">
+    <div class="banner-spin"></div>
+    <div class="banner-body">
+      <div class="banner-title" id="busyText">Переключение аккаунта…</div>
+    </div>
+  </section>
+
+  <div class="toolbar">
+    <button class="btn primary" id="btnAdd">
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+      <span id="btnAddLabel">Добавить аккаунт</span>
+    </button>
+    <button class="btn" id="btnRefresh">
+      <svg id="refreshIcon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+      <span>Лимиты</span>
+    </button>
+    <button class="btn" id="btnCodex">
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg>
+      <span>Открыть Codex</span>
+    </button>
+  </div>
+
+  <div class="section-title"><span>Аккаунты</span><span class="count" id="count">0</span></div>
+  <div class="accounts" id="accounts"></div>
+
+  <div class="section-title"><span>Настройки</span></div>
+  <div class="card settings">
+    <div class="srow">
+      <div class="srow-text">
+        <div class="srow-title">Авто-переключение при лимите</div>
+        <div class="srow-hint">Когда у активного аккаунта кончается лимит — переключить на самый свободный</div>
+      </div>
+      <input type="checkbox" class="switch" id="swAuto">
+    </div>
+    <div class="srow">
+      <div class="srow-text">
+        <div class="srow-title">Плашка в Codex</div>
+        <div class="srow-hint">Плавающая плашка с аккаунтами внутри окна Codex</div>
+      </div>
+      <input type="checkbox" class="switch" id="swPill">
+    </div>
+    <div class="srow">
+      <div class="srow-text">
+        <div class="srow-title">Запускать с Windows</div>
+        <div class="srow-hint">Автозагрузка при входе в систему</div>
+      </div>
+      <input type="checkbox" class="switch" id="swStartup">
+    </div>
+    <div class="srow-col srow">
+      <div class="srow-title">Порт отладки CDP</div>
+      <div class="srow-hint" id="portHint">Авто — свободный порт подбирается сам. Смена порта перезапускает Codex.</div>
+      <div class="port-row">
+        <input type="number" class="port-input" id="portInput" min="1024" max="65535" placeholder="авто" inputmode="numeric">
+        <button class="btn small" id="btnPortAuto">Авто</button>
+        <button class="btn small primary" id="btnPortApply">Применить</button>
+      </div>
+    </div>
+    <div class="linkrow">
+      <button class="btn small ghost" id="btnResetPill">Вернуть плашку на место</button>
+      <button class="btn small ghost" id="btnLog">Журнал</button>
+      <button class="btn small ghost" id="btnData">Папка данных</button>
+    </div>
+  </div>
+
+  <footer class="foot">
+    <div class="foot-hint">Закрытие окна сворачивает его в трей — Codex и менеджер продолжают работать.</div>
+    <button class="btn ghost danger" id="btnQuit">Выход</button>
+  </footer>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+(function () {
+  'use strict';
+
+  var state = null;
+  var lastNoticeId = null;
+  var toastTimer = null;
+  var pollTimer = null;
+  var polling = false;
+  var portFocused = false;
+  var refreshSpinUntil = 0;
+
+  function $(id) { return document.getElementById(id); }
+
+  function esc(v) {
+    return String(v == null ? '' : v).replace(/[&<>"']/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+    });
+  }
+
+  function api() {
+    return (window.pywebview && window.pywebview.api) ? window.pywebview.api : null;
+  }
+
+  function call(name) {
+    var a = api();
+    if (!a || typeof a[name] !== 'function') {
+      return Promise.reject(new Error('API недоступен'));
+    }
+    var args = Array.prototype.slice.call(arguments, 1);
+    return a[name].apply(a, args);
+  }
+
+  function hash(str) {
+    var h = 0;
+    for (var i = 0; i < str.length; i++) { h = (h * 31 + str.charCodeAt(i)) % 360; }
+    return h;
+  }
+
+  function fmtLeft(sec) {
+    sec = Math.max(0, Math.floor(Number(sec) || 0));
+    if (sec < 60) return 'меньше минуты';
+    var d = Math.floor(sec / 86400);
+    var h = Math.floor((sec % 86400) / 3600);
+    var m = Math.floor((sec % 3600) / 60);
+    if (d > 0) return d + ' д' + (h > 0 ? ' ' + h + ' ч' : '');
+    if (h > 0) return h + ' ч' + (m > 0 ? ' ' + m + ' мин' : '');
+    return m + ' мин';
+  }
+
+  function resetLabel(w) {
+    var left = null;
+    if (w.reset_after != null) left = Number(w.reset_after);
+    else if (w.reset_at) left = Number(w.reset_at) - Number((state && state.server_now) || Date.now() / 1000);
+    if (left == null || !isFinite(left) || left <= 0) return '';
+    return 'сброс через ' + fmtLeft(left);
+  }
+
+  function showToast(text, level) {
+    var el = $('toast');
+    if (!text) return;
+    el.textContent = text;
+    el.className = 'toast show' + (level && level !== 'info' ? ' ' + level : '');
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { el.className = 'toast'; }, 3600);
+  }
+
+  function accountHtml(p) {
+    var active = !!p.active;
+    var initials = (p.email || p.name || p.id || '?').trim().charAt(0).toUpperCase() || '?';
+    var hue = hash(p.id || p.email || 'x');
+    var badges = '';
+    if (active) badges += '<span class="badge active">Активен</span>';
+    if (p.best) badges += '<span class="badge best">Лучший</span>';
+    if (p.exhausted) badges += '<span class="badge exhausted">Лимит исчерпан</span>';
+    var meta = [];
+    if (p.plan_label && p.plan_label !== '—') meta.push(esc(p.plan_label));
+    if (p.has_usage && typeof p.score === 'number') meta.push('осталось ' + Math.round(p.score) + '%');
+    if (p.usage_error) meta.push('нет данных о лимитах');
+    var bars = '';
+    if (p.windows && p.windows.length) {
+      bars = '<div class="bars">' + p.windows.map(function (w) {
+        var rem = Math.max(0, Math.min(100, Math.round(Number(w.remaining || 0))));
+        var lvl = rem >= 30 ? 'ok' : (rem >= 10 ? 'warn' : 'low');
+        var reset = resetLabel(w);
+        return '<div class="bar-row">' +
+          '<span class="bar-label">' + esc(w.label || '') + '</span>' +
+          '<div class="bar"><i class="' + lvl + '" style="width:' + rem + '%"></i></div>' +
+          '<span class="bar-val">' + rem + '%</span>' +
+          (reset ? '<span class="bar-reset">' + esc(reset) + '</span>' : '') +
+          '</div>';
+      }).join('') + '</div>';
+    } else if (!p.exhausted) {
+      bars = '<div class="no-usage">Лимиты ещё не загружены</div>';
+    }
+    var cls = 'account' + (active ? ' is-active' : '') + (p.exhausted ? ' is-exhausted' : '');
+    var title = active ? 'Текущий аккаунт' : ('Переключиться на ' + (p.email || 'аккаунт'));
+    return '<div class="' + cls + '" data-id="' + esc(p.id) + '" role="button" tabindex="0" title="' + esc(title) + '">' +
+      '<div class="avatar" style="--h:' + hue + '">' + esc(initials) + '</div>' +
+      '<div class="acc-main">' +
+        '<div class="acc-top"><span class="acc-email">' + esc(p.email || p.id) + '</span>' + badges + '</div>' +
+        (meta.length ? '<div class="acc-meta">' + meta.join(' · ') + '</div>' : '') +
+        bars +
+      '</div>' +
+      (active ? '' : '<div class="acc-go" aria-hidden="true">→</div>') +
+    '</div>';
+  }
+
+  function renderHeader() {
+    var c = state.connection || {};
+    var chip = $('connChip');
+    var sub = $('connSub');
+    var portInfo = 'порт CDP ' + (c.port || '—') + (c.manual_port ? ' · вручную' : ' · авто');
+    if (c.attached) {
+      chip.className = 'chip on';
+      chip.textContent = 'Codex подключён';
+      sub.textContent = portInfo;
+    } else if (c.app_running) {
+      chip.className = 'chip wait';
+      chip.textContent = 'Подключение…';
+      sub.textContent = 'Codex запущен · ' + portInfo;
+    } else {
+      chip.className = 'chip off';
+      chip.textContent = 'Codex не запущен';
+      sub.textContent = portInfo;
+    }
+  }
+
+  function renderBanners() {
+    var busy = state.busy;
+    var login = state.login || {};
+    var isLogin = !!busy && busy.kind === 'login';
+    var loginBanner = $('loginBanner');
+    var busyBanner = $('busyBanner');
+    if (isLogin) {
+      loginBanner.classList.remove('hidden');
+      busyBanner.classList.add('hidden');
+      $('loginText').textContent = login.url
+        ? 'Завершите вход в открытой вкладке браузера. Если вкладка не открылась — нажмите «Открыть вкладку».'
+        : 'Готовлю ссылку для входа…';
+      $('btnOpenLogin').disabled = !login.url;
+    } else {
+      loginBanner.classList.add('hidden');
+      if (busy) {
+        busyBanner.classList.remove('hidden');
+        $('busyText').textContent = busy.text || 'Выполняется операция…';
+      } else {
+        busyBanner.classList.add('hidden');
+      }
+    }
+  }
+
+  function renderToolbar() {
+    var busy = !!state.busy;
+    var isLogin = busy && state.busy.kind === 'login';
+    var full = (state.count || 0) >= (state.max_accounts || 100);
+    var addBtn = $('btnAdd');
+    addBtn.disabled = busy || full;
+    $('btnAddLabel').textContent = isLogin ? 'Вход…' : 'Добавить аккаунт';
+    $('btnRefresh').disabled = isLogin;
+    $('refreshIcon').classList.toggle('spin-icon', Date.now() < refreshSpinUntil);
+  }
+
+  function renderAccounts() {
+    var list = $('accounts');
+    var profiles = state.profiles || [];
+    $('count').textContent = String(profiles.length) + ' / ' + (state.max_accounts || 100);
+    if (!profiles.length) {
+      list.innerHTML = '<div class="empty">Пока нет аккаунтов.<br>Нажмите «Добавить аккаунт» — вход откроется в браузере.</div>';
+      return;
+    }
+    list.innerHTML = profiles.map(accountHtml).join('');
+  }
+
+  function renderSettings() {
+    var s = state.settings || {};
+    var c = state.connection || {};
+    $('swAuto').checked = !!state.auto_switch;
+    $('swPill').checked = !!s.show_pill;
+    $('swStartup').checked = !!s.startup;
+    var hint = 'Сейчас: порт ' + (c.port || '—') + (c.manual_port ? ' (вручную)' : ' (авто)') + '. Смена порта перезапускает Codex.';
+    $('portHint').textContent = hint;
+    if (!portFocused) {
+      $('portInput').value = c.manual_port ? String(c.port || '') : '';
+      $('portInput').placeholder = c.manual_port ? String(c.port || '') : ('авто · ' + (c.port || ''));
+    }
+  }
+
+  function renderNotice() {
+    var n = state.notice;
+    if (!n || !n.text) return;
+    if (lastNoticeId === null) { lastNoticeId = n.id; return; }
+    if (n.id !== lastNoticeId) {
+      lastNoticeId = n.id;
+      showToast(n.text, n.level);
+    }
+  }
+
+  function render() {
+    if (!state) return;
+    renderHeader();
+    renderBanners();
+    renderToolbar();
+    renderAccounts();
+    renderSettings();
+    renderNotice();
+  }
+
+  function applyResponse(res) {
+    if (res && res.state) {
+      state = res.state;
+      render();
+      return true;
+    }
+    return false;
+  }
+
+  function refresh() {
+    if (polling || !api()) return;
+    polling = true;
+    call('get_state').then(function (res) {
+      if (res && res.ok && res.state) {
+        state = res.state;
+        render();
+        return;
+      }
+      if (res && res.error) showToast('Ошибка: ' + res.error, 'error');
+    }).catch(function () {
+      if (state && state.connection) {
+        state.connection.attached = false;
+        $('connChip').className = 'chip off';
+        $('connChip').textContent = 'Нет связи';
+      }
+    }).then(function () {
+      polling = false;
+    });
+  }
+
+  function act(name) {
+    var args = Array.prototype.slice.call(arguments, 1);
+    return call.apply(null, [name].concat(args)).then(function (res) {
+      if (res && res.message && res.ok === false) showToast(res.message, 'error');
+      else if (res && res.message && res.ok) showToast(res.message, 'info');
+      refresh();
+      return res;
+    }).catch(function (e) {
+      showToast('Ошибка: ' + (e && e.message ? e.message : 'нет связи'), 'error');
+    });
+  }
+
+  function onSwitch(pid) {
+    if (!pid) return;
+    if (state && state.active_id === pid) return;
+    if (state && state.busy) { showToast('Дождитесь завершения текущей операции', 'warn'); return; }
+    act('switch', pid);
+  }
+
+  function bind() {
+    $('accounts').addEventListener('click', function (e) {
+      var card = e.target.closest ? e.target.closest('.account') : null;
+      if (card) onSwitch(card.getAttribute('data-id'));
+    });
+    $('accounts').addEventListener('keydown', function (e) {
+      if (e.key !== 'Enter' && e.key !== ' ') return;
+      var card = e.target.closest ? e.target.closest('.account') : null;
+      if (card) { e.preventDefault(); onSwitch(card.getAttribute('data-id')); }
+    });
+
+    $('btnAdd').addEventListener('click', function () { act('add_account'); });
+    $('btnRefresh').addEventListener('click', function () {
+      refreshSpinUntil = Date.now() + 900;
+      renderToolbar();
+      setTimeout(function () { renderToolbar(); }, 950);
+      act('refresh_usage');
+    });
+    $('btnCodex').addEventListener('click', function () { act('open_codex'); });
+
+    $('btnOpenLogin').addEventListener('click', function () { act('open_login_url'); });
+    $('btnCancelLogin').addEventListener('click', function () { act('cancel_login'); });
+
+    $('swAuto').addEventListener('change', function (e) { act('set_auto', e.target.checked); });
+    $('swPill').addEventListener('change', function (e) { act('set_show_pill', e.target.checked); });
+    $('swStartup').addEventListener('change', function (e) {
+      call('set_startup', e.target.checked).then(function (res) {
+        if (res && res.ok === false) showToast(res.message || 'Не удалось изменить автозагрузку', 'error');
+        refresh();
+      }).catch(function () { refresh(); });
+    });
+
+    $('portInput').addEventListener('focus', function () { portFocused = true; });
+    $('portInput').addEventListener('blur', function () { portFocused = false; });
+    $('portInput').addEventListener('keydown', function (e) {
+      if (e.key === 'Enter') $('btnPortApply').click();
+    });
+    $('btnPortApply').addEventListener('click', function () {
+      var raw = ($('portInput').value || '').trim();
+      if (!raw) { showToast('Введите порт или нажмите «Авто»', 'warn'); return; }
+      var n = parseInt(raw, 10);
+      if (!isFinite(n)) { showToast('Некорректный порт', 'error'); return; }
+      act('set_cdp_port', n).then(function () { $('portInput').blur(); });
+    });
+    $('btnPortAuto').addEventListener('click', function () {
+      act('set_cdp_port', 0).then(function () { $('portInput').blur(); });
+    });
+
+    $('btnResetPill').addEventListener('click', function () {
+      call('reset_pill').then(function (res) {
+        if (res && res.message) showToast(res.message, res.ok ? 'info' : 'warn');
+        refresh();
+      }).catch(function () {});
+    });
+    $('btnLog').addEventListener('click', function () { act('open_log'); });
+    $('btnData').addEventListener('click', function () { act('open_data'); });
+    $('btnQuit').addEventListener('click', function () {
+      call('quit_app').catch(function () {});
+    });
+  }
+
+  function start() {
+    if (pollTimer) return;
+    bind();
+    refresh();
+    pollTimer = setInterval(refresh, 800);
+  }
+
+  if (window.pywebview && window.pywebview.api) {
+    start();
+  } else {
+    window.addEventListener('pywebviewready', start);
+    setTimeout(function () {
+      if (!pollTimer && !api()) {
+        $('connChip').className = 'chip off';
+        $('connChip').textContent = 'Нет связи';
+        $('connSub').textContent = 'Окно запущено без pywebview — откройте exe или run_switcher.py';
+      }
+    }, 4000);
+  }
+})();
+</script>
+</body>
+</html>

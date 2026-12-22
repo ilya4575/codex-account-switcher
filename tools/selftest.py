@@ -1,0 +1,765 @@
+# Codex Account Switcher — offline logic self-test (no live app, network or real profiles touched)
+
+# Language: Python 3.14, Windows 11
+# Run: python tools\selftest.py
+
+from __future__ import annotations
+
+import base64
+import json
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from app import dpapi, manager as manager_mod, store as store_mod, upstream
+from app.common import auth_identity, is_chatgpt_auth, profile_id_for
+
+PASS = 0
+
+
+def check(name: str, cond: bool, detail: str = "") -> None:
+    global PASS
+    if not cond:
+        raise AssertionError(f"{name} failed: {detail}")
+    PASS += 1
+    print(f"ok  {name}")
+
+
+def b64(o) -> str:
+    return base64.urlsafe_b64encode(json.dumps(o, separators=(",", ":")).encode()).decode().rstrip("=")
+
+
+def jwt(payload: dict) -> str:
+    return b64({"alg": "none", "typ": "JWT"}) + "." + b64(payload) + ".sig"
+
+
+def synth_auth(account_id: str, email: str, plan: str = "plus", exp: int | None = None) -> dict:
+    claims = {
+        "email": email,
+        "name": email.split("@")[0],
+        "https://api.openai.com/auth": {
+            "chatgpt_account_id": account_id,
+            "chatgpt_user_id": "user-" + account_id,
+            "chatgpt_plan_type": plan,
+        },
+        "exp": int(exp if exp is not None else time.time() + 3600),
+    }
+    return {
+        "auth_mode": "chatgpt",
+        "OPENAI_API_KEY": None,
+        "tokens": {
+            "id_token": jwt(claims),
+            "access_token": jwt(claims),
+            "refresh_token": "refresh-" + account_id,
+            "account_id": account_id,
+        },
+        "last_refresh": "2026-12-21T00:00:00Z",
+    }
+
+
+def make_usage(fetched_at: float, windows: list[tuple[str, int, int]], limit_reached: bool = False, plan: str = "plus") -> dict:
+    ws = []
+    for key, secs, remaining in windows:
+        ws.append(
+            {
+                "key": key,
+                "seconds": secs,
+                "label": upstream.window_label(secs),
+                "used": 100 - remaining,
+                "remaining": remaining,
+                "reset_at": 1800000000,
+                "reset_after": 3600,
+            }
+        )
+    score = min([w["remaining"] for w in ws]) if ws else (0 if limit_reached else 100)
+    if limit_reached:
+        score = 0
+    return {
+        "plan": plan,
+        "windows": ws,
+        "limit_reached": limit_reached,
+        "reached_type": "primary_window" if limit_reached else None,
+        "score": score,
+        "fetched_at": fetched_at,
+    }
+
+
+# --------------------------------------------------------------------------- window labels
+def test_window_labels() -> None:
+    check("label 5h", upstream.window_label(18000) == "5 ч")
+    check("label weekly", upstream.window_label(604800) == "нед.")
+    check("label 30d", upstream.window_label(2592000) == "30 дн.")
+    check("label 24h", upstream.window_label(86400) == "сутки")
+    check("label hours", upstream.window_label(10800) == "3 ч")
+    check("label minutes", upstream.window_label(120) == "2 мин")
+
+
+# --------------------------------------------------------------------------- usage parsing
+def test_usage_parsing() -> None:
+    plus = {
+        "plan_type": "plus",
+        "rate_limit": {
+            "limit_reached": False,
+            "primary_window": {"used_percent": 42.4, "limit_window_seconds": 18000, "reset_after_seconds": 1200, "reset_at": 111},
+            "secondary_window": {"used_percent": 10, "limit_window_seconds": 604800, "reset_after_seconds": 100000, "reset_at": 222},
+        },
+        "rate_limit_reached_type": None,
+    }
+    u = upstream.usage_to_limits(plus)
+    check("plus windows count", len(u["windows"]) == 2, str(u))
+    check("plus labels", [w["label"] for w in u["windows"]] == ["5 ч", "нед."])
+    check("plus used rounding", [w["used"] for w in u["windows"]] == [42, 10])
+    check("plus remaining", [w["remaining"] for w in u["windows"]] == [58, 90])
+    check("plus score is min remaining", u["score"] == 58)
+    check("plus not exhausted", u["limit_reached"] is False)
+    check("plus reset passthrough", u["windows"][0]["reset_at"] == 111 and u["windows"][1]["reset_after"] == 100000)
+
+    free = {
+        "plan_type": "free",
+        "rate_limit": {
+            "limit_reached": False,
+            "primary_window": {"used_percent": 0, "limit_window_seconds": 2592000, "reset_after_seconds": 2590495, "reset_at": 333},
+            "secondary_window": None,
+        },
+        "rate_limit_reached_type": None,
+    }
+    uf = upstream.usage_to_limits(free)
+    check("free single 30d window", len(uf["windows"]) == 1 and uf["windows"][0]["label"] == "30 дн." and uf["score"] == 100)
+    check("free plan", uf["plan"] == "free")
+
+    # Exhaustion by remaining == 0
+    exhausted = {
+        "plan_type": "plus",
+        "rate_limit": {
+            "limit_reached": False,
+            "primary_window": {"used_percent": 100, "limit_window_seconds": 18000, "reset_after_seconds": 50, "reset_at": 1},
+            "secondary_window": {"used_percent": 20, "limit_window_seconds": 604800, "reset_after_seconds": 50, "reset_at": 2},
+        },
+        "rate_limit_reached_type": None,
+    }
+    ue = upstream.usage_to_limits(exhausted)
+    check("window at 0 marks exhausted", ue["limit_reached"] is True and ue["score"] == 0)
+    check("exhausted keeps windows", len(ue["windows"]) == 2)
+
+    # Exhaustion by limit_reached / rate_limit_reached_type
+    reached = {
+        "plan_type": "plus",
+        "rate_limit": {"limit_reached": False, "primary_window": {"used_percent": 50, "limit_window_seconds": 18000}},
+        "rate_limit_reached_type": "primary_window",
+    }
+    ur = upstream.usage_to_limits(reached)
+    check("reached_type marks exhausted", ur["limit_reached"] is True and ur["score"] == 0 and ur["reached_type"] == "primary_window")
+
+    empty = upstream.usage_to_limits({"plan_type": "plus", "rate_limit": {}})
+    check("no windows default not exhausted", empty["limit_reached"] is False and empty["score"] == 100 and empty["windows"] == [])
+
+
+# --------------------------------------------------------------------------- identity / auth
+def test_identity() -> None:
+    auth = synth_auth("acct-1", "person@example.com", "plus")
+    ident = auth_identity(auth)
+    check("identity email", ident["email"] == "person@example.com")
+    check("identity account", ident["account_id"] == "acct-1")
+    check("identity plan", ident["plan"] == "plus")
+    check("identity user", ident["user_id"] == "user-acct-1")
+    check("chatgpt auth predicate", is_chatgpt_auth(auth) is True)
+    check("profile id = account id", profile_id_for(ident, auth) == "acct-1")
+    bad = dict(auth)
+    bad["auth_mode"] = "apikey"
+    check("apikey not chatgpt auth", is_chatgpt_auth(bad) is False)
+    check("garbage not auth", is_chatgpt_auth({"auth_mode": "chatgpt", "tokens": None}) is False)
+
+    # Non-expired vs expired expiry reading
+    expired = synth_auth("acct-2", "x@example.com", exp=100)
+    check("expired access_exp parsed", auth_identity(expired)["access_exp"] == 100)
+
+
+# --------------------------------------------------------------------------- dpapi
+def test_dpapi() -> None:
+    plain = b'{"tokens":{"access_token":"secret-value"}}'
+    enc = dpapi.protect(plain)
+    check("dpapi ciphertext differs", enc != plain and len(enc) > len(plain))
+    check("dpapi roundtrip", dpapi.unprotect(enc) == plain)
+    try:
+        dpapi.unprotect(enc[:-3] + bytes([enc[-3] ^ 0xFF]) + enc[-2:])
+        tampered_ok = False
+    except Exception:
+        tampered_ok = True
+    check("dpapi tamper rejected", tampered_ok)
+
+
+# --------------------------------------------------------------------------- store
+def test_store() -> None:
+    tmp = Path(tempfile.mkdtemp(prefix="dd-selftest-"))
+    old_store_dir = store_mod.PROFILES_DIR
+    old_auth_path = store_mod.AUTH_PATH
+    try:
+        store_mod.PROFILES_DIR = tmp / "profiles"
+        store_mod.AUTH_PATH = tmp / "missing-auth.json"
+        store_mod.PROFILES_DIR.mkdir(parents=True, exist_ok=True)
+        st = store_mod.ProfileStore(path=tmp / "profiles.json")
+        check("empty store starts empty", st.profiles() == [] and st.active_id is None and st.auto_switch is True)
+
+        a = synth_auth("acct-a", "a@example.com", "free")
+        b = synth_auth("acct-b", "b@example.com", "plus")
+        pa = st.upsert_auth(a, source="oauth")
+        pb = st.upsert_auth(b, source="oauth")
+        check("store upsert ids", pa == "acct-a" and pb == "acct-b")
+        check("first upsert becomes active", st.active_id == "acct-a")
+        check("store has two profiles", [p["email"] for p in st.profiles()] == ["a@example.com", "b@example.com"])
+        check("store blob encrypted at rest", (store_mod.PROFILES_DIR / "acct-a.bin").read_bytes()[:4] != b'{"to')
+        got = st.get_auth("acct-a")
+        check("store auth roundtrip", bool(got) and got["tokens"]["account_id"] == "acct-a" and got["tokens"]["refresh_token"] == "refresh-acct-a")
+
+        st.set_active(pb)
+        check("set_active", st.active_id == "acct-b")
+        st.set_auto_switch(False)
+        check("auto_switch off persists", st.auto_switch is False)
+        st.set_auto_switch(True)
+
+        usage = make_usage(100.0, [("primary_window", 18000, 70), ("secondary_window", 604800, 40)])
+        st.update_usage(pb, usage, None)
+        prof_b = st.get_profile(pb)
+        check("update_usage stored", prof_b["usage"]["score"] == 40 and prof_b["usage_error"] is None)
+        check("usage updates plan", prof_b["plan"] == "plus")
+
+        st.update_usage(pb, None, "таймаут сети")
+        prof_b = st.get_profile(pb)
+        check("usage error keeps last usage", prof_b["usage"]["score"] == 40 and prof_b["usage_error"] == "таймаут сети")
+
+        # Re-upsert must not blank known usage
+        st.upsert_auth(synth_auth("acct-b", "b@example.com", "plus"), source="refresh")
+        prof_b = st.get_profile(pb)
+        check("token update preserves usage", prof_b["usage"]["score"] == 40 and prof_b["usage_error"] is None)
+
+        # Reload from disk
+        st2 = store_mod.ProfileStore(path=tmp / "profiles.json")
+        check("reload persists active/auto/profiles", st2.active_id == "acct-b" and st2.auto_switch is True and len(st2.profiles()) == 2)
+        check("reload auth decrypts", st2.get_auth("acct-b")["tokens"]["account_id"] == "acct-b")
+
+        st2.delete_profile("acct-b")
+        check("delete active falls back", st2.active_id == "acct-a" and len(st2.profiles()) == 1)
+        check("delete removes blob", not (store_mod.PROFILES_DIR / "acct-b.bin").exists())
+
+        # 100-account cap
+        st3 = store_mod.ProfileStore(path=tmp / "cap.json")
+        for i in range(100):
+            st3.upsert_auth(synth_auth(f"cap-{i}", f"cap{i}@example.com"))
+        check("cap allows 100", len(st3.profiles()) == 100)
+        try:
+            st3.upsert_auth(synth_auth("cap-overflow", "over@example.com"))
+            capped = False
+        except store_mod.StoreError:
+            capped = True
+        check("cap rejects 101st", capped)
+        check("updating existing at cap allowed", st3.upsert_auth(synth_auth("cap-0", "cap0@example.com")) == "cap-0")
+    finally:
+        store_mod.PROFILES_DIR = old_store_dir
+        store_mod.AUTH_PATH = old_auth_path
+        try:
+            import shutil
+
+            shutil.rmtree(tmp, ignore_errors=True)
+        except Exception:
+            pass
+
+
+# --------------------------------------------------------------------------- manager state + auto-switch
+class StubStore:
+    def __init__(self, profiles: list[dict], active_id: str | None, auto: bool = True):
+        self._profiles = profiles
+        self.active_id = active_id
+        self.auto_switch = auto
+        self.settings = {
+            "show_pill": True,
+            "cdp_port_mode": "auto",
+            "launch_app_on_start": True,
+            "debug_port": 0,
+        }
+        self.notice = None
+
+    def get_setting(self, key: str, default=None):
+        return self.settings.get(key, default)
+
+    def update_settings(self, **fields) -> None:
+        self.settings.update(fields)
+
+    def set_auto_switch(self, value: bool) -> None:
+        self.auto_switch = bool(value)
+
+    def profiles(self) -> list[dict]:
+        return [dict(p) for p in self._profiles]
+
+    def get_profile(self, pid: str):
+        for p in self._profiles:
+            if p["id"] == pid:
+                return dict(p)
+        return None
+
+    def find_by_account(self, account_id: str):
+        for p in self._profiles:
+            if p.get("account_id") == account_id or p["id"] == account_id:
+                return dict(p)
+        return None
+
+    def set_active(self, pid: str) -> None:
+        self.active_id = pid
+
+
+def bare_manager(store: StubStore):
+    m = object.__new__(manager_mod.Manager)
+    m.store = store
+    m.busy = None
+    m.busy_lock = threading.RLock()
+    m.notice = None
+    m.notice_lock = threading.RLock()
+    m.cdp = object()
+    m.op_lock = threading.Lock()
+    m.auto_marker = None
+    m.last_no_candidate_notice = 0.0
+    m.notice_seq = 0
+    m.ui_check_next = 0.0
+    m.usage = None
+    m.port = 9333
+    m.ever_attached = False
+    m.login = None
+    m.login_cancel_event = None
+    m.tray = None
+    m.gui = None
+    m.last_state = None
+    m._last_reconcile_warn = ""
+    m._stopping = False
+    m.stop_event = threading.Event()
+    return m
+
+
+def prof(pid: str, email: str, usage: dict | None, added_at: float = 1.0) -> dict:
+    return {
+        "id": pid,
+        "email": email,
+        "name": "",
+        "plan": (usage or {}).get("plan") or "plus",
+        "windows": [],
+        "has_usage": usage is not None,
+        "usage": usage,
+        "usage_error": None,
+        "added_at": added_at,
+    }
+
+
+def test_build_state() -> None:
+    profiles = [
+        prof("a", "a@example.com", make_usage(10.0, [("primary_window", 18000, 40), ("secondary_window", 604800, 70)]), added_at=1),
+        prof("b", "b@example.com", make_usage(10.0, [("primary_window", 18000, 58), ("secondary_window", 604800, 90)]), added_at=2),
+        prof("c", "c@example.com", None, added_at=3),
+        prof("d", "d@example.com", make_usage(10.0, [("primary_window", 18000, 0)], limit_reached=True), added_at=4),
+    ]
+    st = StubStore(profiles, "a")
+    m = bare_manager(st)
+    state = m.build_state()
+    by_id = {e["id"]: e for e in state["profiles"]}
+    check("state active flag", by_id["a"]["active"] is True and by_id["b"]["active"] is False)
+    check("state windows mapped", [w["label"] for w in by_id["a"]["windows"]] == ["5 ч", "нед."])
+    check("state exhausted flagged", by_id["d"]["exhausted"] is True and by_id["a"]["exhausted"] is False)
+    check("state best picks highest score", state["best_id"] == "b" and by_id["b"]["best"] is True and sum(1 for e in state["profiles"] if e["best"]) == 1)
+    check("state no-usage profile", by_id["c"]["has_usage"] is False and by_id["c"]["score"] is None)
+    check("state counts", state["count"] == 4 and state["max_accounts"] == 100)
+    check("plan label free/paid", manager_mod._plan_label("free") == "Free" and manager_mod._plan_label("plus") == "Plus" and manager_mod._plan_label("") == "—")
+
+    # Tie: active wins
+    st_tie = StubStore(
+        [
+            prof("a", "a@example.com", make_usage(10.0, [("primary_window", 18000, 70)])),
+            prof("b", "b@example.com", make_usage(10.0, [("primary_window", 18000, 70)])),
+        ],
+        "a",
+    )
+    check("state tie prefers active", bare_manager(st_tie).build_state()["best_id"] == "a")
+
+    # All exhausted / zero scores -> no best badge
+    st_zero = StubStore(
+        [
+            prof("a", "a@example.com", make_usage(10.0, [("primary_window", 18000, 0)], limit_reached=True)),
+            prof("b", "b@example.com", make_usage(10.0, [("primary_window", 18000, 0)], limit_reached=True)),
+        ],
+        "a",
+    )
+    check("state no best when all empty", bare_manager(st_zero).build_state()["best_id"] is None)
+
+    # Single account never gets "best" (nothing to switch to)
+    st_one = StubStore([prof("a", "a@example.com", make_usage(10.0, [("primary_window", 18000, 80)]))], "a")
+    check("state single profile no best", bare_manager(st_one).build_state()["best_id"] is None)
+
+    # Signature ignores server_now and catches real changes
+    s1 = m.build_state()
+    s2 = dict(s1)
+    s2["server_now"] = s1["server_now"] + 12345.0
+    check("state sig ignores server_now", manager_mod.Manager._state_sig(s1) == manager_mod.Manager._state_sig(s2))
+    s3 = dict(s1)
+    s3["auto_switch"] = not s1["auto_switch"]
+    check("state sig detects changes", manager_mod.Manager._state_sig(s1) != manager_mod.Manager._state_sig(s3))
+
+
+def test_auto_switch() -> None:
+    # Active exhausted, two healthy candidates -> highest score wins, marker prevents loop.
+    active_used = make_usage(100.0, [("primary_window", 18000, 0)], limit_reached=True)
+    b_used = make_usage(100.0, [("primary_window", 18000, 58), ("secondary_window", 604800, 90)])
+    c_used = make_usage(100.0, [("primary_window", 18000, 72), ("secondary_window", 604800, 65)])
+    d_used = make_usage(100.0, [("primary_window", 18000, 0)], limit_reached=True)
+    st = StubStore(
+        [
+            prof("a", "a@example.com", active_used),
+            prof("b", "b@example.com", b_used),
+            prof("c", "c@example.com", c_used),
+            prof("d", "d@example.com", d_used),
+            prof("e", "e@example.com", None),
+        ],
+        "a",
+        auto=True,
+    )
+    m = bare_manager(st)
+    calls: list[tuple[str, str]] = []
+    notices: list[tuple[str, str]] = []
+    m.request_switch = lambda pid, reason="manual": calls.append((pid, reason))
+    m._push_notice = lambda text, level="info": notices.append((text, level))
+    m._maybe_auto_switch()
+    check("auto picks highest score", calls == [("c", "auto")], str(calls))
+    check("auto notice mentions both emails", bool(notices) and "a@example.com" in notices[0][0] and "c@example.com" in notices[0][0], str(notices))
+    check("auto notice level warn", notices and notices[0][1] == "warn")
+    m._maybe_auto_switch()
+    check("auto marker prevents repeat", calls == [("c", "auto")])
+
+    # Toggle off -> no switch even if marker cleared
+    st2 = StubStore(
+        [
+            prof("a", "a@example.com", active_used),
+            prof("b", "b@example.com", b_used),
+        ],
+        "a",
+        auto=False,
+    )
+    m2 = bare_manager(st2)
+    calls2: list[tuple[str, str]] = []
+    m2.request_switch = lambda pid, reason="manual": calls2.append((pid, reason))
+    m2._push_notice = lambda text, level="info": None
+    m2._maybe_auto_switch()
+    check("auto disabled does nothing", calls2 == [])
+
+    # Active not exhausted -> nothing
+    st3 = StubStore(
+        [
+            prof("a", "a@example.com", make_usage(100.0, [("primary_window", 18000, 50)])),
+            prof("b", "b@example.com", b_used),
+        ],
+        "a",
+        auto=True,
+    )
+    m3 = bare_manager(st3)
+    calls3: list[tuple[str, str]] = []
+    m3.request_switch = lambda pid, reason="manual": calls3.append((pid, reason))
+    m3._push_notice = lambda text, level="info": None
+    m3._maybe_auto_switch()
+    check("healthy active not switched", calls3 == [])
+
+    # No candidates -> warn once, no switch; retry within 45 s stays quiet
+    st4 = StubStore(
+        [
+            prof("a", "a@example.com", active_used),
+            prof("d", "d@example.com", d_used),
+            prof("e", "e@example.com", None),
+        ],
+        "a",
+        auto=True,
+    )
+    m4 = bare_manager(st4)
+    calls4: list[tuple[str, str]] = []
+    notices4: list[tuple[str, str]] = []
+    m4.request_switch = lambda pid, reason="manual": calls4.append((pid, reason))
+    m4._push_notice = lambda text, level="info": notices4.append((text, level))
+    m4._maybe_auto_switch()
+    check("no candidate no switch", calls4 == [])
+    check("no candidate warns", len(notices4) == 1 and notices4[0][1] == "warn", str(notices4))
+    m4._maybe_auto_switch()
+    check("no-candidate notice throttled", len(notices4) == 1)
+
+    # Busy or detached -> nothing
+    m5 = bare_manager(
+        StubStore([prof("a", "a@example.com", active_used), prof("b", "b@example.com", b_used)], "a", auto=True)
+    )
+    m5.cdp = None
+    calls5: list[tuple[str, str]] = []
+    m5.request_switch = lambda pid, reason="manual": calls5.append((pid, reason))
+    m5._push_notice = lambda text, level="info": None
+    m5._maybe_auto_switch()
+    check("detached manager no auto-switch", calls5 == [])
+
+
+# --------------------------------------------------------------------------- token expiry guard + helper paths
+def test_expired_guard() -> None:
+    old = synth_auth("acct-old", "old@example.com", exp=int(time.time()) - 60)
+
+    class ExpiredStore:
+        def get_auth(self, pid):
+            return old
+
+    try:
+        upstream.check_profile_usage("acct-old", store=ExpiredStore(), allow_refresh=False)
+        raised = False
+    except upstream.TokenExpired:
+        raised = True
+    except Exception:
+        raised = False
+    check("expired active token needs app refresh (no refresh attempt)", raised)
+
+
+def test_login_error_path() -> None:
+    """Regression: a failing account/login/start used to deadlock on its own non-reentrant lock."""
+    import shutil
+
+    tmp = Path(tempfile.mkdtemp(prefix="dd-login-"))
+    old_tmp = upstream.TMP_DIR
+    old_server = upstream.AppServer
+
+    class FailingServer:
+        closed = False
+
+        def __init__(self, home, exe=None):
+            self.home = Path(home)
+
+        def initialize(self) -> None:
+            pass
+
+        def send(self, method, params=None, timeout=25.0):
+            return {"error": {"message": "boom"}}
+
+        def close(self) -> None:
+            FailingServer.closed = True
+
+    upstream.TMP_DIR = tmp
+    upstream.AppServer = FailingServer
+    try:
+        login = upstream.ChatGptLogin()
+        result: dict[str, str] = {}
+
+        def run() -> None:
+            try:
+                login.start()
+            except upstream.UpstreamError as e:
+                result["error"] = str(e)
+
+        worker = threading.Thread(target=run, daemon=True)
+        worker.start()
+        worker.join(3.0)
+        check("login start error returns without deadlock", not worker.is_alive())
+        check("login start error is reported", "login/start" in result.get("error", ""), str(result))
+        check("login start error closes server", FailingServer.closed is True)
+        acquired = login._lock.acquire(timeout=0.5)
+        check("login lock released after error", acquired)
+        if acquired:
+            login._lock.release()
+        check("login start error removes temp home", not any(tmp.iterdir()))
+        check("login start error leaves no server", login.server is None and login.home is None)
+    finally:
+        upstream.TMP_DIR = old_tmp
+        upstream.AppServer = old_server
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_network_errors() -> None:
+    import requests
+
+    blocked = upstream.AccessBlocked("HTTP 403: chatgpt.com блокирует прямой доступ (Cloudflare)")
+    sb = manager_mod._short_error(blocked)
+    check("blocked error is concise", "VPN" in sb and "<html" not in sb and len(sb) < 90)
+    check("network error is concise", "нет связи" in manager_mod._short_error(upstream.NetworkError("сеть: ReadTimeout")))
+    html_err = upstream.UpstreamError("HTTP 403: <html><body>Cloudflare blocked</body></html>")
+    s = manager_mod._short_error(html_err)
+    check("html stripped from generic 403", "<html" not in s and "403" in s and "VPN" in s)
+    check("timeout concise", manager_mod._short_error(requests.exceptions.ReadTimeout("x")) == "таймаут сети")
+    check("expired concise", manager_mod._short_error(upstream.TokenExpired("x")) == "токен истёк")
+
+    class NetUsage:
+        net_down = True
+        net_error_text = "Нет доступа к chatgpt.com. Включите VPN/прокси — лимиты обновятся автоматически."
+
+    st = StubStore([prof("a", "a@example.com", make_usage(10.0, [("primary_window", 18000, 80)]))], "a")
+    m = bare_manager(st)
+    check("net_error absent by default", m.build_state()["net_error"] is None)
+    m.usage = NetUsage()
+    state = m.build_state()
+    check("net_error included in state", bool(state["net_error"]) and "VPN" in state["net_error"])
+    s2 = dict(state)
+    s2["net_error"] = None
+    check("state sig detects net_error change", manager_mod.Manager._state_sig(state) != manager_mod.Manager._state_sig(s2))
+
+    # Backoff schedule on a bare UsageMonitor (no threads started)
+    mon = object.__new__(manager_mod.UsageMonitor)
+    mon.fail_streak = {}
+    check("usage interval normal active", mon._interval_for("a", "a") == 10.0)
+    check("usage interval normal other", mon._interval_for("b", "a") == 120.0)
+    mon.fail_streak["a"] = 1
+    check("usage interval active backoff 1", mon._interval_for("a", "a") == 20.0)
+    mon.fail_streak["a"] = 5
+    check("usage interval active backoff capped", mon._interval_for("a", "a") == 60.0)
+    mon.fail_streak["b"] = 1
+    check("usage interval other backoff 1", mon._interval_for("b", "a") == 240.0)
+    mon.fail_streak["b"] = 2
+    check("usage interval other backoff capped", mon._interval_for("b", "a") == 300.0)
+    mon.fail_streak["a"] = 0
+    check("usage interval resets after success", mon._interval_for("a", "a") == 10.0)
+
+
+def test_reconcile() -> None:
+    import shutil
+
+    tmp = Path(tempfile.mkdtemp(prefix="dd-reconcile-"))
+    old_auth_path = manager_mod.AUTH_PATH
+    pa = prof("a", "a@example.com", None)
+    pa["account_id"] = "accA"
+    pb = prof("b", "b@example.com", None)
+    pb["account_id"] = "accB"
+    try:
+        auth_file = tmp / "auth.json"
+        auth_file.write_text(json.dumps(synth_auth("accB", "b@example.com")), encoding="utf-8")
+        manager_mod.AUTH_PATH = auth_file
+        st = StubStore([pa, pb], "a")
+        m = bare_manager(st)
+        m.notice_seq = 0
+        m.last_state = None
+        m._last_reconcile_warn = ""
+        m.tray = None
+        changed = m.sync_active_auth()
+        check("reconcile adopts disk account", changed is False and st.active_id == "b")
+        check("reconcile notice names account", bool(m.notice and "b@example.com" in m.notice["text"]))
+
+        # Unknown account on disk: keep current active, warn once.
+        auth_file.write_text(json.dumps(synth_auth("accZ", "z@example.com")), encoding="utf-8")
+        st.active_id = "a"
+        m.notice = None
+        m.sync_active_auth()
+        check("reconcile unknown account keeps active", st.active_id == "a")
+        check("reconcile unknown account warns", bool(m.notice and m.notice["level"] == "warn"))
+        m.notice = None
+        m.sync_active_auth()
+        check("reconcile unknown account warns once", m.notice is None)
+
+        # Mid-switch: never override active_id while busy.
+        auth_file.write_text(json.dumps(synth_auth("accB", "b@example.com")), encoding="utf-8")
+        m.busy = {"kind": "switch", "text": "switching"}
+        m.sync_active_auth()
+        check("reconcile skipped during switch", st.active_id == "a")
+    finally:
+        manager_mod.AUTH_PATH = old_auth_path
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_tray_and_port() -> None:
+    from app import common, tray
+
+    p = common.pick_free_port()
+    check("dynamic port in range", 1024 < p < 65536 and common.port_is_free(p))
+    check("tray module constructs command", "run_switcher.py" in tray.startup_command() or tray.startup_command().startswith('"'))
+    check("tray has lifecycle api", all(hasattr(tray.Tray, n) for n in ("start", "stop", "set_tooltip", "_show_menu")))
+    check("tray icon present", (common.APP_DIR / "assets" / "icon.ico").exists())
+    check("ui drag helpers exported", "function onPillPointerDown" in (common.APP_DIR / "switcher_ui.js").read_text(encoding="utf-8"))
+    check("ui reset position exported", "__codexSwitcherResetPos" in (common.APP_DIR / "switcher_ui.js").read_text(encoding="utf-8"))
+
+
+def test_gui_state() -> None:
+    from app import common, gui as gui_mod, tray as tray_mod
+
+    profs = [
+        prof("a", "a@example.com", make_usage(10.0, [("primary_window", 18000, 40)])),
+        prof("b", "b@example.com", make_usage(10.0, [("primary_window", 18000, 70)])),
+    ]
+    st = StubStore(profs, "a")
+    m = bare_manager(st)
+    m.cdp = None
+    gs = m.gui_state()
+    check("gui state connection block", set(gs["connection"]) >= {"attached", "app_running", "port", "manual_port", "ever_attached"})
+    check("gui state settings block", gs["settings"]["show_pill"] is True and "launch_app_on_start" in gs["settings"])
+    check("gui state login block", gs["login"] == {"active": False, "url": None})
+    check("gui state keeps accounts", gs["count"] == 2 and gs["profiles"][0]["email"] == "a@example.com")
+
+    m.set_show_pill(False)
+    check("show_pill off persisted", st.get_setting("show_pill") is False and m.gui_state()["settings"]["show_pill"] is False)
+    m.set_show_pill(True)
+    check("show_pill on persisted", st.get_setting("show_pill") is True)
+
+    old_procs = manager_mod.app_processes
+    manager_mod.app_processes = lambda: []
+    try:
+        bad_ok, bad_msg = m.apply_cdp_port(80)
+        check("gui port rejects low port", bad_ok is False and "1024" in bad_msg)
+        check("gui port error pushes notice", bool(m.notice) and m.notice["level"] == "error")
+        old_auto = m.apply_cdp_port(0)
+        check("gui port auto picks free port", old_auto[0] is True and 1024 < m.port < 65536)
+        check("gui port auto mode saved", st.get_setting("cdp_port_mode") == "auto" and st.get_setting("debug_port") == m.port)
+        manual_ok, _ = m.apply_cdp_port(m.port)
+        check("gui port manual accepts current port", manual_ok is True and st.get_setting("cdp_port_mode") == "manual")
+    finally:
+        manager_mod.app_processes = old_procs
+
+    html = (common.APP_DIR / "gui.html").read_text(encoding="utf-8")
+    check("gui html present and wired", "pywebview.api" in html and "set_show_pill" in html and "set_cdp_port" in html)
+    check("gui module api methods", all(hasattr(gui_mod.GuiApi, n) for n in ("get_state", "switch", "add_account", "set_show_pill", "set_startup", "set_cdp_port", "quit_app")))
+    check("gui html path exists", gui_mod.GUI_HTML_PATH.exists())
+    check("ui destroy hook exported", "__codexSwitcherDestroy" in (common.APP_DIR / "switcher_ui.js").read_text(encoding="utf-8"))
+    check("tray window items exist", hasattr(tray_mod, "ID_SHOW_WINDOW") and hasattr(tray_mod, "ID_PILL"))
+    check("show window flag under data dir", manager_mod.SHOW_WINDOW_FLAG.parent == common.DATA_DIR)
+
+
+def test_project_paths() -> None:
+    from app import common
+
+    check("project root has run_switcher.py", (common.ROOT / "run_switcher.py").exists())
+    check("ui script present", (common.APP_DIR / "switcher_ui.js").exists())
+    check("max accounts 100", common.MAX_ACCOUNTS == 100)
+    check("debug port fallback 9333", common.DEBUG_PORT == 9333)
+
+
+def main() -> int:
+    # Keep the real manager log clean: silence log() in app modules while self-testing.
+    import app.common as _common
+
+    mods = [_common, store_mod, upstream, manager_mod]
+    saved = [(m, m.log) for m in mods]
+    for m, _ in saved:
+        m.log = lambda *a, **k: None
+    tests = [
+        test_window_labels,
+        test_usage_parsing,
+        test_identity,
+        test_dpapi,
+        test_store,
+        test_build_state,
+        test_auto_switch,
+        test_expired_guard,
+        test_login_error_path,
+        test_network_errors,
+        test_reconcile,
+        test_tray_and_port,
+        test_gui_state,
+        test_project_paths,
+    ]
+    try:
+        for t in tests:
+            t()
+    except AssertionError as e:
+        print("FAIL:", e)
+        return 1
+    finally:
+        for m, fn in saved:
+            m.log = fn
+    print(f"\nAll {PASS} checks passed.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

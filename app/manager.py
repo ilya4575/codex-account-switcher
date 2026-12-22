@@ -1,0 +1,1425 @@
+# Codex Account Switcher — manager daemon
+
+# Language: Python 3.14, Windows 11
+# Target: keeps Codex desktop under CDP control, injects the bottom-right account panel,
+#         swaps auth.json per account, tracks 5h/weekly limits and auto-switches on exhaustion.
+
+from __future__ import annotations
+
+import json
+import msvcrt
+import os
+import re
+import shutil
+import sys
+import threading
+import time
+import traceback
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from typing import Any
+
+import psutil
+import requests
+
+from . import dpapi
+from .codex_app import (
+    CDP,
+    app_processes,
+    app_server_processes,
+    cdp_targets,
+    find_app,
+    focus_app_window,
+    json_for_js,
+    launch_app,
+    pick_page,
+    stop_app,
+)
+from .common import (
+    ACTIVE_USAGE_INTERVAL,
+    APP_DIR,
+    AUTH_PATH,
+    BACKUP_DIR,
+    DATA_DIR,
+    DEBUG_PORT,
+    INSTANCE_LOCK,
+    MAX_ACCOUNTS,
+    OTHER_USAGE_INTERVAL,
+    TMP_DIR,
+    USAGE_WORKERS,
+    atomic_write_bytes,
+    atomic_write_text,
+    auth_identity,
+    ensure_dirs,
+    is_chatgpt_auth,
+    log,
+    now,
+    pick_free_port,
+    port_is_free,
+    profile_id_for,
+    read_auth_file,
+    rotate_log_if_large,
+)
+from .store import ProfileStore
+from .upstream import (
+    AccessBlocked,
+    ChatGptLogin,
+    NetworkError,
+    TokenExpired,
+    Unauthorized,
+    UpstreamError,
+    check_profile_usage,
+)
+
+UI_JS_PATH = APP_DIR / "switcher_ui.js"
+SHOW_WINDOW_FLAG = DATA_DIR / "show_window.flag"
+
+
+def _plan_label(plan: str) -> str:
+    p = (plan or "").strip()
+    if not p:
+        return "—"
+    known = {
+        "free": "Free",
+        "plus": "Plus",
+        "pro": "Pro",
+        "team": "Team",
+        "business": "Business",
+        "enterprise": "Enterprise",
+        "edu": "Edu",
+        "go": "Go",
+    }
+    low = p.lower()
+    return known.get(low, low[:1].upper() + low[1:])
+
+
+def _short_error(e: Exception) -> str:
+    if isinstance(e, TokenExpired):
+        return "токен истёк"
+    if isinstance(e, Unauthorized):
+        return "сессия недействительна (401)"
+    if isinstance(e, AccessBlocked):
+        return "нет доступа к chatgpt.com (Cloudflare 403) — включите VPN/прокси"
+    if isinstance(e, NetworkError):
+        return "нет связи с chatgpt.com"
+    if isinstance(e, requests.exceptions.Timeout):
+        return "таймаут сети"
+    if isinstance(e, requests.exceptions.ConnectionError):
+        return "нет соединения"
+    s = str(e)
+    if "<" in s and ">" in s:
+        s = re.sub(r"<[^>]*>", " ", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    if "HTTP 403" in s:
+        return "нет доступа к chatgpt.com (HTTP 403) — включите VPN/прокси"
+    return (s or type(e).__name__)[:150]
+
+
+# ============================================================================ usage monitor
+
+
+class UsageMonitor(threading.Thread):
+    def __init__(self, manager: "Manager"):
+        super().__init__(daemon=True, name="usage-monitor")
+        self.manager = manager
+        self.store = manager.store
+        self.wake = threading.Event()
+        self.stop_event = threading.Event()
+        self.lock = threading.Lock()
+        self.force_all = False
+        self.force_ids: set[str] = set()
+        self.last_attempt: dict[str, float] = {}
+        self.pool = ThreadPoolExecutor(max_workers=USAGE_WORKERS, thread_name_prefix="usage")
+        self.last_confirmed_usage: dict[str, Any] = {}
+        self.fail_streak: dict[str, int] = {}
+        self.net_down = False
+        self.net_error_text = ""
+        self._last_net_log = 0.0
+
+    def _interval_for(self, pid: str, active: str | None) -> float:
+        base = ACTIVE_USAGE_INTERVAL if pid == active else OTHER_USAGE_INTERVAL
+        streak = self.fail_streak.get(pid, 0)
+        if not streak:
+            return float(base)
+        # Back off on repeated failures (e.g. VPN/proxy is off) instead of hammering every 10 s.
+        cap = 60.0 if pid == active else 300.0
+        floor = 20.0 if pid == active else 60.0
+        return min(max(base * (2 if streak == 1 else 6), floor), cap)
+
+    def force_all_now(self) -> None:
+        with self.lock:
+            self.force_all = True
+        self.wake.set()
+
+    def force(self, pid: str) -> None:
+        with self.lock:
+            self.force_ids.add(pid)
+        self.wake.set()
+
+    def stop(self) -> None:
+        self.stop_event.set()
+        self.wake.set()
+        try:
+            self.pool.shutdown(wait=False, cancel_futures=True)
+        except Exception:
+            pass
+
+    def _check(self, pid: str, allow_refresh: bool) -> tuple[str, str, Any, bool]:
+        try:
+            limits = check_profile_usage(pid, self.store, allow_refresh=allow_refresh)
+            self.store.update_usage(pid, limits, None)
+            return ("ok", pid, limits, False)
+        except Exception as e:
+            msg = _short_error(e)
+            connectivity = isinstance(e, (AccessBlocked, NetworkError, requests.exceptions.RequestException))
+            self.store.update_usage(pid, None, msg)
+            return ("err", pid, msg, connectivity)
+
+    def run(self) -> None:
+        time.sleep(1.0)
+        while not self.stop_event.is_set():
+            try:
+                if self.manager.cdp is None or self.manager.busy and self.manager.busy.get("kind") == "switch":
+                    self.wake.wait(0.4)
+                    self.wake.clear()
+                    continue
+                self.manager.sync_active_auth()
+                active = self.store.active_id
+                profiles = self.store.profiles()
+                ids = {p["id"] for p in profiles}
+                with self.lock:
+                    self.force_ids &= ids
+                    force_all = self.force_all
+                    self.force_all = False
+                    forced = set(self.force_ids)
+                    self.force_ids.clear()
+                t = time.time()
+                # Drop timestamps/streaks for removed profiles so ids can be reused cleanly.
+                for pid in list(self.last_attempt):
+                    if pid not in ids:
+                        self.last_attempt.pop(pid, None)
+                        self.fail_streak.pop(pid, None)
+                due: list[str] = []
+                for p in profiles:
+                    pid = p["id"]
+                    last = self.last_attempt.get(pid, 0.0)
+                    interval = self._interval_for(pid, active)
+                    if force_all or pid in forced or last == 0.0 or (t - last) >= interval:
+                        due.append(pid)
+                if not due:
+                    self.wake.wait(0.5)
+                    self.wake.clear()
+                    continue
+                due.sort(key=lambda x: 0 if x == active else 1)
+                futs = {}
+                for pid in due:
+                    self.last_attempt[pid] = t
+                    futs[self.pool.submit(self._check, pid, pid != active)] = pid
+                errors = 0
+                connectivity_errors = 0
+                any_ok = False
+                for fut in as_completed(futs):
+                    pid = futs[fut]
+                    try:
+                        status, _, payload, connectivity = fut.result()
+                        if status == "err":
+                            errors += 1
+                            if connectivity:
+                                connectivity_errors += 1
+                            streak = self.fail_streak.get(pid, 0) + 1
+                            self.fail_streak[pid] = streak
+                            if streak == 1 or streak % 12 == 0:
+                                log(f"usage: {pid[:8]} -> {payload} (fail #{streak})")
+                        else:
+                            any_ok = True
+                            self.fail_streak[pid] = 0
+                    except Exception as e:
+                        errors += 1
+                        log(f"usage task crashed: {e}")
+                if any_ok:
+                    self.net_down = False
+                    self.net_error_text = ""
+                elif errors and connectivity_errors == errors:
+                    self.net_down = True
+                    self.net_error_text = "Нет доступа к chatgpt.com. Включите VPN/прокси — лимиты обновятся автоматически."
+                    now_t = time.time()
+                    if now_t - self._last_net_log > 60.0:
+                        self._last_net_log = now_t
+                        log("usage: chatgpt.com is unreachable (403/timeout); backing off, last known limits kept")
+                self.manager.on_usage_batch_done(due)
+            except Exception:
+                log("usage monitor error: " + traceback.format_exc()[:800])
+                self.wake.wait(1.0)
+                self.wake.clear()
+
+
+# ============================================================================ manager
+
+
+class Manager:
+    def __init__(self) -> None:
+        ensure_dirs()
+        self.store = ProfileStore()
+        self.ui_js = UI_JS_PATH.read_text(encoding="utf-8")
+        self.cdp: CDP | None = None
+        self.busy: dict[str, Any] | None = None
+        self.busy_lock = threading.RLock()
+        self.notice: dict[str, Any] | None = None
+        self.notice_lock = threading.RLock()
+        self.notice_seq = 0
+        self.op_lock = threading.Lock()
+        self.login: ChatGptLogin | None = None
+        self.login_cancel_event: threading.Event | None = None
+        self.usage: UsageMonitor | None = None
+
+        self.grace_until = 0.0
+        self.no_cdp_since: float | None = None
+        self.ever_attached = False
+        self.last_attach_err = 0.0
+
+        self.ui_check_next = 0.0
+        self.next_sync = 0.0
+        self.last_sig: str | None = None
+        self.last_push = 0.0
+        self.last_state: dict[str, Any] | None = None
+
+        self.switch_finish: tuple[str, float] | None = None
+        self.pending_switch_notice: dict[str, Any] | None = None
+        self.auto_marker: Any = None
+        self.last_no_candidate_notice = 0.0
+        self.stop_event = threading.Event()
+        self.tray: Any = None
+        self.gui: Any = None
+        self.on_show_window: Any = None
+        self.on_quit_gui: Any = None
+        self._stopping = False
+        self.next_tray = 0.0
+        self._last_reconcile_warn = ""
+        self.port = self._resolve_port()
+
+    # ------------------------------------------------------------------ debug port
+    def _show_pill_enabled(self) -> bool:
+        try:
+            return bool(self.store.get_setting("show_pill", True))
+        except Exception:
+            return True
+
+    def _resolve_port(self) -> int:
+        """Reuse the saved CDP port when possible, otherwise persist a free one."""
+        try:
+            saved = int(self.store.get_setting("debug_port", 0) or 0)
+        except Exception:
+            saved = 0
+        manual = False
+        try:
+            manual = str(self.store.get_setting("cdp_port_mode", "auto")) == "manual"
+        except Exception:
+            manual = False
+        if manual and 1024 < saved < 65536:
+            if cdp_targets(saved, timeout=0.4) or port_is_free(saved):
+                log(f"cdp: using manual debug port {saved}")
+                return saved
+            log(f"cdp: manual port {saved} is busy; falling back to a free port")
+        elif saved > 1024:
+            if cdp_targets(saved, timeout=0.4):
+                log(f"cdp: reusing debug port {saved} (Codex already listening)")
+                return saved
+            if port_is_free(saved):
+                return saved
+            log(f"cdp: saved port {saved} is busy; picking a free one")
+        port = pick_free_port()
+        try:
+            self.store.update_settings(debug_port=port)
+        except Exception as e:
+            log(f"cdp: could not persist port {port}: {e}")
+        log(f"cdp: using debug port {port}")
+        return port
+
+    def apply_cdp_port(self, requested: int) -> tuple[bool, str]:
+        """Switch CDP port: 0/None = auto-pick, otherwise manual. Restarts Codex if port changed."""
+        try:
+            requested = int(requested or 0)
+        except Exception:
+            self._push_notice("Некорректный порт", "error")
+            return False, "Некорректный порт"
+        if requested and not (1024 <= requested <= 65535):
+            self._push_notice("Порт должен быть от 1024 до 65535", "error")
+            return False, "Порт должен быть от 1024 до 65535"
+        if requested:
+            already_ours = bool(cdp_targets(requested, timeout=0.4))
+            if not already_ours and not port_is_free(requested):
+                msg = f"Порт {requested} занят другой программой"
+                self._push_notice(msg, "error")
+                return False, msg
+        old_port = self.port
+        if requested:
+            new_port = requested
+            self.store.update_settings(cdp_port_mode="manual", debug_port=new_port)
+        else:
+            new_port = pick_free_port()
+            self.store.update_settings(cdp_port_mode="auto", debug_port=new_port)
+        self.port = new_port
+        log(f"cdp: port -> {new_port} (mode={'manual' if requested else 'auto'}, was {old_port})")
+        if new_port != old_port:
+            was_running = self.cdp is not None or bool(app_processes())
+            self._drop_cdp()
+            if was_running:
+                try:
+                    stop_app(graceful_wait=1.2)
+                except Exception as e:
+                    log(f"cdp: stop_app failed: {e}")
+                try:
+                    appdir = find_app()
+                    if appdir:
+                        self.grace_until = time.time() + 24.0
+                        self.no_cdp_since = None
+                        p = launch_app(appdir, new_port)
+                        log(f"cdp: relaunched Codex pid={p.pid} port={new_port}")
+                    else:
+                        log("cdp: Codex package not found for relaunch")
+                except Exception as e:
+                    log(f"cdp: relaunch failed: {e}")
+        self.ui_check_next = 0.0
+        changed = new_port != old_port
+        suffix = " — Codex перезапускается" if changed else ""
+        msg = f"Порт CDP: {new_port}{suffix}"
+        self._push_notice(msg, "good")
+        return True, msg
+
+    # ------------------------------------------------------------------ small state helpers
+    def _set_busy(self, d: dict[str, Any] | None) -> None:
+        with self.busy_lock:
+            self.busy = dict(d) if d else None
+
+    def _clear_busy(self) -> None:
+        with self.busy_lock:
+            self.busy = None
+
+    def _push_notice(self, text: str, level: str = "info") -> None:
+        with self.notice_lock:
+            self.notice_seq += 1
+            self.notice = {"id": self.notice_seq, "text": text, "level": level, "ts": now()}
+        self.ui_check_next = 0.0
+        log(f"notice: {text}")
+
+    def _get_busy(self) -> dict[str, Any] | None:
+        with self.busy_lock:
+            if not self.busy:
+                return None
+            b = dict(self.busy)
+            b.pop("deadline", None)
+            b.pop("started", None)
+            return b
+
+    def _get_notice(self) -> dict[str, Any] | None:
+        with self.notice_lock:
+            return dict(self.notice) if self.notice else None
+
+    # ------------------------------------------------------------------ startup / app lifecycle
+    def startup_launch(self) -> None:
+        if cdp_targets(self.port, timeout=1.0):
+            return
+        if app_processes():
+            # Running without our debug port: tick() will relaunch it after a short grace.
+            return
+        if not self.store.data.get("launch_app_on_start", True):
+            return
+        try:
+            appdir = find_app()
+            if not appdir:
+                log("startup: OpenAI.Codex package not found")
+                return
+            self.grace_until = time.time() + 24.0
+            p = launch_app(appdir, self.port)
+            log(f"startup: launched Codex {appdir.name} pid={p.pid} port={self.port}")
+        except Exception as e:
+            self.grace_until = 0.0
+            log(f"startup: launch failed: {e}")
+
+    def _manage_app_processes(self, t: float) -> None:
+        """Called when CDP is unavailable and no switch is in progress."""
+        procs = app_processes()
+        if not procs:
+            self.no_cdp_since = None
+            return
+        if t < self.grace_until:
+            return
+        if self.no_cdp_since is None:
+            self.no_cdp_since = t
+            return
+        if t - self.no_cdp_since < 3.0:
+            return
+        # App is running without a reachable debugging port (e.g. started from the Store shortcut).
+        if not self.op_lock.acquire(blocking=False):
+            return
+        try:
+            log("Codex is running without CDP; relaunching with --remote-debugging-port")
+            stop_app(graceful_wait=1.2)
+            appdir = find_app()
+            if not appdir:
+                log("relaunch: package not found")
+                return
+            self.grace_until = time.time() + 24.0
+            p = launch_app(appdir, self.port)
+            self.no_cdp_since = None
+            log(f"relaunch: launched Codex pid={p.pid} port={self.port}")
+        except Exception as e:
+            log(f"relaunch failed: {e}")
+            self.grace_until = 0.0
+        finally:
+            self.op_lock.release()
+
+    # ------------------------------------------------------------------ CDP attach / inject
+    def _install_ui(self, cdp: CDP) -> None:
+        if not self._show_pill_enabled():
+            return
+        try:
+            cdp.call("Runtime.addBinding", {"name": "__codexSwitcherSend"}, timeout=5)
+        except Exception as e:
+            log(f"addBinding failed: {str(e)[:120]}")
+        try:
+            cdp.call("Page.addScriptToEvaluateOnNewDocument", {"source": self.ui_js}, timeout=6)
+        except Exception as e:
+            log(f"addScriptToEvaluateOnNewDocument failed: {str(e)[:120]}")
+        cdp.evaluate(self.ui_js, timeout=10)
+
+    def _try_attach(self, target: dict[str, Any]) -> bool:
+        cdp = None
+        try:
+            cdp = CDP(target["webSocketDebuggerUrl"])
+            cdp.call("Runtime.enable", timeout=5)
+            try:
+                cdp.call("Page.enable", timeout=5)
+            except Exception:
+                pass
+            try:
+                cdp.call("Page.setBypassCSP", {"enabled": True}, timeout=5)
+            except Exception as e:
+                log(f"setBypassCSP failed: {str(e)[:120]}")
+            self._install_ui(cdp)
+            self.cdp = cdp
+            self.grace_until = 0.0
+            self.no_cdp_since = None
+            self.ever_attached = True
+            self.last_sig = None
+            self.ui_check_next = 0.0
+            log(f"attached to renderer: {target.get('url', '')[:100]}")
+            # Flush context events collected during initial calls, then push state.
+            try:
+                cdp.events.clear()
+            except Exception:
+                pass
+            self._push_state(cdp, force=True)
+            return True
+        except Exception as e:
+            if cdp is not None:
+                cdp.close()
+            if time.time() - self.last_attach_err > 5.0:
+                self.last_attach_err = time.time()
+                log(f"attach failed: {type(e).__name__}: {str(e)[:160]}")
+            return False
+
+    def _drop_cdp(self) -> None:
+        if self.cdp is not None:
+            try:
+                self.cdp.close()
+            except Exception:
+                pass
+        self.cdp = None
+        self.last_sig = None
+        self.last_state = None
+        self.ui_check_next = 0.0
+
+    def _ensure_ui_and_push(self, t: float) -> None:
+        cdp = self.cdp
+        if cdp is None:
+            return
+        if not self._show_pill_enabled():
+            return
+        typ = cdp.evaluate("typeof window.__codexSwitcherUpdate", timeout=5)
+        if typ != "function":
+            log("UI missing in page; re-injecting")
+            self._install_ui(cdp)
+            self.last_sig = None
+        self._push_state(cdp, force=False, t=t)
+
+    def _push_state(self, cdp: CDP | None = None, force: bool = False, t: float | None = None) -> None:
+        cdp = cdp or self.cdp
+        if cdp is None:
+            return
+        t = t if t is not None else time.time()
+        state = self.build_state()
+        self.last_state = state
+        sig = self._state_sig(state)
+        if not force and sig == self.last_sig and (t - self.last_push) < 10.0:
+            return
+        expr = "window.__codexSwitcherUpdate(" + json_for_js(state) + ")"
+        cdp.evaluate(expr, timeout=8)
+        self.last_sig = sig
+        self.last_push = t
+
+    # ------------------------------------------------------------------ state snapshot
+    def build_state(self) -> dict[str, Any]:
+        profiles = self.store.profiles()
+        active_id = self.store.active_id
+        entries: list[dict[str, Any]] = []
+        best_id = None
+        best_score = -1
+        for p in profiles:
+            usage = p.get("usage") if isinstance(p.get("usage"), dict) else None
+            has_usage = bool(usage)
+            windows: list[dict[str, Any]] = []
+            if usage:
+                for w in usage.get("windows") or []:
+                    windows.append(
+                        {
+                            "label": w.get("label") or "",
+                            "remaining": w.get("remaining", 0),
+                            "used": w.get("used", 0),
+                            "reset_at": w.get("reset_at"),
+                            "reset_after": w.get("reset_after"),
+                        }
+                    )
+            exhausted = bool(usage and usage.get("limit_reached"))
+            score = usage.get("score", 0) if usage else None
+            plan = p.get("plan") or (usage.get("plan") if usage else "") or ""
+            entry = {
+                "id": p["id"],
+                "email": p.get("email") or "",
+                "name": p.get("name") or "",
+                "plan": plan,
+                "plan_label": _plan_label(plan),
+                "active": p["id"] == active_id,
+                "source": p.get("source") or "",
+                "windows": windows,
+                "has_usage": has_usage,
+                "exhausted": exhausted,
+                "score": score,
+                "usage_error": p.get("usage_error"),
+                "usage_at": p.get("usage_at") or 0,
+                "added_at": p.get("added_at") or 0,
+                "last_used_at": p.get("last_used_at") or 0,
+            }
+            entries.append(entry)
+            if has_usage and not exhausted:
+                sc = int(score or 0)
+                if sc > best_score or (sc == best_score and p["id"] == active_id):
+                    best_score = sc
+                    best_id = p["id"]
+        if len(entries) <= 1 or best_score <= 0:
+            best_id = None
+        for e in entries:
+            e["best"] = bool(best_id and e["id"] == best_id)
+        usage_mon = getattr(self, "usage", None)
+        net_error = usage_mon.net_error_text if (usage_mon is not None and getattr(usage_mon, "net_down", False)) else None
+        return {
+            "active_id": active_id,
+            "auto_switch": self.store.auto_switch,
+            "profiles": entries,
+            "best_id": best_id,
+            "busy": self._get_busy(),
+            "notice": self._get_notice(),
+            "count": len(entries),
+            "max_accounts": MAX_ACCOUNTS,
+            "net_error": net_error,
+            "server_now": now(),
+        }
+
+    @staticmethod
+    def _state_sig(state: dict[str, Any]) -> str:
+        s = dict(state)
+        s.pop("server_now", None)
+        return json.dumps(s, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+
+    # ------------------------------------------------------------------ UI events
+    def _process_events(self, events: list[dict[str, Any]]) -> None:
+        for ev in events:
+            if not isinstance(ev, dict):
+                continue
+            m = ev.get("method")
+            if m == "Runtime.bindingCalled":
+                params = ev.get("params") or {}
+                if params.get("name") == "__codexSwitcherSend":
+                    try:
+                        action = json.loads(params.get("payload") or "{}")
+                    except Exception:
+                        continue
+                    try:
+                        self._handle_action(action)
+                    except Exception:
+                        log("action handler error: " + traceback.format_exc()[:600])
+            elif m in (
+                "Runtime.executionContextCreated",
+                "Runtime.executionContextDestroyed",
+                "Runtime.executionContextsCleared",
+                "Page.frameNavigated",
+                "Page.loadEventFired",
+                "Inspector.targetCrashed",
+            ):
+                self.ui_check_next = 0.0
+                self.last_sig = None
+
+    def _handle_action(self, action: dict[str, Any]) -> None:
+        if not isinstance(action, dict):
+            return
+        typ = action.get("type")
+        if typ == "switch":
+            self.request_switch(str(action.get("id") or ""), "manual")
+        elif typ == "toggle_auto":
+            val = bool(action.get("value"))
+            self.store.set_auto_switch(val)
+            log(f"auto-switch -> {val}")
+            self.ui_check_next = 0.0
+        elif typ == "refresh":
+            if self.usage:
+                self.usage.force_all_now()
+            log("manual usage refresh requested")
+        elif typ == "add_account":
+            self.start_login()
+        elif typ == "login_open_url":
+            if self.login is not None:
+                self.login.open_browser()
+            else:
+                self._push_notice("Окно входа уже закрыто", "warn")
+        elif typ == "login_cancel":
+            if self.login_cancel_event is not None:
+                self.login_cancel_event.set()
+                log("login cancel requested")
+
+    # ------------------------------------------------------------------ auth sync / backup
+    def sync_active_auth(self, force: bool = False) -> bool:
+        active = self.store.active_id
+        if not active:
+            return False
+        meta = self.store.get_profile(active)
+        if not meta:
+            return False
+        disk = read_auth_file(AUTH_PATH)
+        if not disk:
+            return False
+        disk_ident = auth_identity(disk)
+        disk_account = disk_ident.get("account_id") or ""
+        if not meta.get("account_id") or disk_account != meta.get("account_id"):
+            # Reconcile: manual login/logout or a crash mid-switch can leave auth.json on another account.
+            busy = self._get_busy()
+            if disk_account and not (busy and busy.get("kind") in ("switch", "login")):
+                other = self.store.find_by_account(disk_account)
+                if other and other.get("id") != active:
+                    try:
+                        self.store.set_active(other["id"])
+                        self.ui_check_next = 0.0
+                        email = other.get("email") or other["id"]
+                        log(f"reconcile: adopted account {email} from auth.json")
+                        self._push_notice(f"Codex вошёл как {email} — активный профиль синхронизирован", "info")
+                        if self.usage:
+                            self.usage.force(other["id"])
+                    except Exception as e:
+                        log(f"reconcile: failed to adopt disk account: {e}")
+                elif not other and self._last_reconcile_warn != disk_account:
+                    self._last_reconcile_warn = disk_account
+                    email = disk_ident.get("email") or disk_account
+                    log(f"reconcile: unknown account on disk: {email}")
+                    self._push_notice(f"Codex использует аккаунт вне списка ({email}) — добавьте его через «+»", "warn")
+            return False
+        stored = self.store.get_auth(active)
+        if stored is None:
+            return False
+
+        def sig(a: dict[str, Any]) -> str:
+            return json.dumps(
+                {"t": a.get("tokens"), "l": a.get("last_refresh"), "m": a.get("auth_mode")},
+                sort_keys=True,
+                ensure_ascii=False,
+            )
+
+        if sig(disk) != sig(stored):
+            self.store.upsert_auth(disk, source="active-sync")
+            log(f"synced refreshed auth.json into active profile {meta.get('email') or active}")
+            return True
+        return False
+
+    def _backup_auth(self, auth: dict[str, Any] | None) -> None:
+        if not auth:
+            return
+        try:
+            hist = BACKUP_DIR / "history"
+            hist.mkdir(parents=True, exist_ok=True)
+            stamp = time.strftime("%Y%m%d-%H%M%S") + f"-{int(time.time() * 1000) % 1000:03d}"
+            plain = json.dumps(auth, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            atomic_write_bytes(hist / f"auth-{stamp}.bin", dpapi.protect(plain))
+            # History snapshots are DPAPI-protected per user; drop legacy plaintext copies and old ones.
+            legacy = list(hist.glob("auth-*.json"))
+            for old in legacy:
+                try:
+                    old.unlink()
+                except Exception:
+                    pass
+            files = sorted(hist.glob("auth-*.bin"), key=lambda p: p.stat().st_mtime, reverse=True)
+            for old in files[20:]:
+                try:
+                    old.unlink()
+                except Exception:
+                    pass
+        except Exception as e:
+            log(f"auth backup failed: {e}")
+
+    # ------------------------------------------------------------------ switching
+    def request_switch(self, pid: str, reason: str = "manual") -> None:
+        if not pid:
+            return
+        if self.busy is not None:
+            self._push_notice("Дождитесь завершения текущей операции", "warn")
+            return
+        target = self.store.get_profile(pid)
+        if not target:
+            self._push_notice("Аккаунт не найден", "error")
+            return
+        if pid == self.store.active_id:
+            return
+        if not self.op_lock.acquire(blocking=False):
+            self._push_notice("Дождитесь завершения текущей операции", "warn")
+            return
+        try:
+            email = target.get("email") or pid
+            self._set_busy(
+                {
+                    "kind": "switch",
+                    "text": f"Переключаю на {email}…",
+                    "started": time.time(),
+                    "deadline": time.time() + 45.0,
+                }
+            )
+            self.switch_finish = None
+            self.pending_switch_notice = None
+            self.ui_check_next = 0.0
+            log(f"switch requested -> {email} ({pid}) reason={reason}")
+            th = threading.Thread(target=self._do_switch, args=(pid, reason), daemon=True, name="switch-worker")
+            th.start()
+        except Exception:
+            self.op_lock.release()
+            self._clear_busy()
+            raise
+
+    @staticmethod
+    def _wait_new_app_server(old_pids: set[int], timeout: float) -> int | None:
+        end = time.time() + timeout
+        while time.time() < end:
+            for p in app_server_processes():
+                if p["pid"] not in old_pids:
+                    return p["pid"]
+            time.sleep(0.05)
+        return None
+
+    @staticmethod
+    def _kill_app_servers() -> set[int]:
+        pids = set()
+        for p in app_server_processes():
+            pids.add(p["pid"])
+            try:
+                psutil.Process(p["pid"]).kill()
+            except Exception:
+                pass
+        return pids
+
+    @staticmethod
+    def _auth_file_for_write(auth: dict[str, Any]) -> str:
+        return json.dumps(auth, ensure_ascii=False, indent=2)
+
+    def _do_switch(self, pid: str, reason: str) -> None:
+        t0 = time.time()
+        old_active = self.store.active_id
+        old_profile = self.store.get_profile(old_active) if old_active else None
+        old_auth_disk: dict[str, Any] | None = None
+        ok_hot = False
+        try:
+            self.sync_active_auth()
+            target = self.store.get_profile(pid)
+            auth = self.store.get_auth(pid)
+            if not target or not auth or not is_chatgpt_auth(auth):
+                raise RuntimeError("профиль не найден или токены повреждены")
+            old_auth_disk = read_auth_file(AUTH_PATH)
+            self._backup_auth(old_auth_disk)
+            want_account = str((auth.get("tokens") or {}).get("account_id") or auth_identity(auth).get("account_id") or "")
+
+            # ---- hot swap: write auth.json, then restart only the app-server child (respawns in ~0.1 s)
+            atomic_write_text(AUTH_PATH, self._auth_file_for_write(auth))
+            self.store.set_active(pid)
+            old_pids = self._kill_app_servers()
+            if not old_pids:
+                raise RuntimeError("app-server не найден для горячего переключения")
+            new_pid = self._wait_new_app_server(old_pids, timeout=6.0)
+            if not new_pid:
+                raise RuntimeError("app-server не перезапустился")
+            # If the dying old app-server happened to rewrite auth.json after our write, fix it once.
+            disk = read_auth_file(AUTH_PATH)
+            got_account = str((disk.get("tokens") or {}).get("account_id") or auth_identity(disk).get("account_id") or "") if disk else ""
+            if got_account != want_account:
+                log("auth.json was overwritten during hot swap; rewriting and respawning app-server again")
+                atomic_write_text(AUTH_PATH, self._auth_file_for_write(auth))
+                old_pids2 = self._kill_app_servers()
+                new_pid = self._wait_new_app_server(old_pids2, timeout=6.0)
+                if not new_pid:
+                    raise RuntimeError("app-server не перезапустился (повтор)")
+                disk = read_auth_file(AUTH_PATH)
+                got_account = str((disk.get("tokens") or {}).get("account_id") or auth_identity(disk).get("account_id") or "") if disk else ""
+                if got_account != want_account:
+                    raise RuntimeError("auth.json перезаписывается другим процессом")
+            email = (target.get("email") or pid)
+            if reason == "auto" and old_profile:
+                text = f"Лимит {old_profile.get('email') or 'аккаунта'} исчерпан — переключено на {email}"
+            else:
+                text = f"Аккаунт переключён: {email}"
+            self.pending_switch_notice = {"text": text, "level": "good"}
+            self.switch_finish = ("hot_ready", time.time() + 1.0)
+            self.ui_check_next = 0.0
+            self.auto_marker = None
+            if self.usage:
+                self.usage.force(pid)
+            ok_hot = True
+            log(f"switch(hot) done in {time.time() - t0:.2f}s -> {email}; new app-server pid={new_pid}")
+        except Exception as e:
+            log("hot switch failed: " + str(e)[:200])
+        if ok_hot:
+            self.op_lock.release()
+            return
+        # ---- fallback: full app restart (also handles the case where the app was closed)
+        try:
+            log("switch: falling back to full app restart")
+            target = self.store.get_profile(pid)
+            auth = self.store.get_auth(pid)
+            if not target or not auth or not is_chatgpt_auth(auth):
+                raise RuntimeError("профиль не найден или токены повреждены")
+            atomic_write_text(AUTH_PATH, self._auth_file_for_write(auth))
+            self.store.set_active(pid)
+            stop_app(graceful_wait=1.2)
+            self._drop_cdp()
+            self.grace_until = time.time() + 25.0
+            self.no_cdp_since = None
+            appdir = find_app()
+            if not appdir:
+                raise RuntimeError("Codex не найден в WindowsApps")
+            self._backup_auth(read_auth_file(AUTH_PATH))
+            p = launch_app(appdir, self.port)
+            email = target.get("email") or pid
+            self.pending_switch_notice = {"text": f"Аккаунт переключён: {email}", "level": "good"}
+            self.switch_finish = ("on_attach", time.time())
+            self.ui_check_next = 0.0
+            self.auto_marker = None
+            if self.usage:
+                self.usage.force(pid)
+            log(f"switch(full) launched pid={p.pid} after {time.time() - t0:.2f}s -> {email}")
+        except Exception as e2:
+            log("switch failed completely: " + traceback.format_exc()[:900])
+            # Roll back to the previous account when possible.
+            try:
+                if old_auth_disk:
+                    atomic_write_text(AUTH_PATH, self._auth_file_for_write(old_auth_disk))
+                if old_active and self.store.get_profile(old_active):
+                    self.store.set_active(old_active)
+            except Exception:
+                pass
+            self.switch_finish = None
+            self.pending_switch_notice = None
+            self._clear_busy()
+            self._push_notice("Не удалось переключить аккаунт: " + (_short_error(e2) if isinstance(e2, Exception) else "ошибка"), "error")
+        finally:
+            try:
+                self.op_lock.release()
+            except RuntimeError:
+                pass
+
+    def _maybe_finish_switch(self, t: float) -> None:
+        b = self.busy
+        if not b or b.get("kind") != "switch":
+            return
+        mode = self.switch_finish
+        if mode is not None:
+            kind, ts = mode
+            if self.cdp is not None and t >= ts:
+                notice = self.pending_switch_notice or {"text": "Аккаунт переключён", "level": "good"}
+                self.switch_finish = None
+                self.pending_switch_notice = None
+                self._clear_busy()
+                self._push_notice(notice["text"], notice.get("level", "good"))
+                self.ui_check_next = 0.0
+                log("switch finished; UI resumed")
+                return
+        deadline = float(b.get("deadline") or 0)
+        if deadline and t > deadline:
+            self.switch_finish = None
+            self.pending_switch_notice = None
+            self._clear_busy()
+            self._push_notice("Переключение заняло слишком много времени — проверьте окно Codex", "error")
+            log("switch timed out")
+
+    # ------------------------------------------------------------------ add account (OAuth login)
+    def start_login(self) -> None:
+        if self.busy is not None:
+            self._push_notice("Дождитесь завершения текущей операции", "warn")
+            return
+        if len(self.store.profiles()) >= MAX_ACCOUNTS:
+            self._push_notice(f"Достигнут лимит {MAX_ACCOUNTS} аккаунтов", "warn")
+            return
+        if not self.op_lock.acquire(blocking=False):
+            self._push_notice("Дождитесь завершения текущей операции", "warn")
+            return
+        try:
+            self._set_busy({"kind": "login", "text": "Ожидание входа в браузере…", "started": time.time()})
+            cancel = threading.Event()
+            self.login_cancel_event = cancel
+            login = ChatGptLogin()
+            self.login = login
+            self.ui_check_next = 0.0
+            log("login: starting browser OAuth flow")
+            threading.Thread(target=self._do_login, args=(login, cancel), daemon=True, name="login-worker").start()
+        except Exception as e:
+            self.login = None
+            self.login_cancel_event = None
+            self._clear_busy()
+            try:
+                self.op_lock.release()
+            except RuntimeError:
+                pass
+            self._push_notice("Не удалось запустить вход: " + _short_error(e), "error")
+
+    def _do_login(self, login: ChatGptLogin, cancel: threading.Event) -> None:
+        try:
+            url = login.start()
+            log("login: OAuth URL ready; opening browser")
+            login.open_browser()
+            self.ui_check_next = 0.0
+            auth = login.wait(timeout=300.0, cancel_event=cancel)
+            if auth is None:
+                self._push_notice("Вход отменён", "info")
+                log("login: cancelled by user")
+                return
+            ident = auth_identity(auth)
+            email = ident.get("email") or ident.get("account_id") or "аккаунт"
+            account_id = ident.get("account_id") or ""
+            existed = bool(account_id and self.store.find_by_account(account_id))
+            pid = self.store.upsert_auth(auth, source="oauth")
+            log(f"login: captured tokens for {email} ({pid}) existed={existed} plan={ident.get('plan')}")
+            # Fresh install / signed-out app: the first OAuth account becomes active in the store,
+            # so also put its auth on disk and respawn app-server to sign the app in.
+            if self.store.active_id == pid:
+                disk = read_auth_file(AUTH_PATH)
+                disk_account = ""
+                if disk:
+                    disk_account = str((disk.get("tokens") or {}).get("account_id") or auth_identity(disk).get("account_id") or "")
+                if disk_account != account_id:
+                    try:
+                        self._backup_auth(disk)
+                        atomic_write_text(AUTH_PATH, self._auth_file_for_write(auth))
+                        old_pids = self._kill_app_servers()
+                        new_pid = self._wait_new_app_server(old_pids, timeout=6.0) if old_pids else None
+                        log(f"login: first active account written to auth.json; app-server respawn pid={new_pid}")
+                        self.ui_check_next = 0.0
+                    except Exception as e:
+                        log(f"login: could not apply first account to disk: {e}")
+            if self.usage:
+                self.usage.force(pid)
+            if existed:
+                self._push_notice(f"Аккаунт {email} уже был в списке — токены обновлены", "good")
+            else:
+                self._push_notice(f"Аккаунт добавлен: {email}", "good")
+        except UpstreamError as e:
+            log(f"login failed: {e}")
+            self._push_notice("Не удалось войти: " + str(e)[:160], "error")
+        except Exception as e:
+            log("login crashed: " + traceback.format_exc()[:900])
+            self._push_notice("Ошибка входа: " + _short_error(e), "error")
+        finally:
+            try:
+                login.close()
+            except Exception:
+                pass
+            self.login = None
+            self.login_cancel_event = None
+            self._clear_busy()
+            try:
+                self.op_lock.release()
+            except RuntimeError:
+                pass
+            self.ui_check_next = 0.0
+
+    # ------------------------------------------------------------------ auto-switch
+    def on_usage_batch_done(self, ids: list[str]) -> None:
+        self.ui_check_next = 0.0
+
+    def _maybe_auto_switch(self) -> None:
+        if self.busy is not None or self.cdp is None:
+            return
+        if not self.store.auto_switch:
+            return
+        active = self.store.active_id
+        if not active:
+            return
+        profiles = self.store.profiles()
+        ap = next((p for p in profiles if p["id"] == active), None)
+        if not ap:
+            return
+        usage = ap.get("usage") if isinstance(ap.get("usage"), dict) else None
+        if not usage or not usage.get("limit_reached"):
+            return
+        marker = (active, usage.get("fetched_at"))
+        if self.auto_marker == marker:
+            return
+        # Make sure no other heavy operation (login/switch) owns the lock.
+        if not self.op_lock.acquire(blocking=False):
+            return
+        self.op_lock.release()
+        candidates = [
+            p
+            for p in profiles
+            if p["id"] != active
+            and isinstance(p.get("usage"), dict)
+            and not p["usage"].get("limit_reached")
+            and int(p["usage"].get("score") or 0) > 0
+        ]
+        self.auto_marker = marker
+        if not candidates:
+            if time.time() - self.last_no_candidate_notice > 45.0:
+                self.last_no_candidate_notice = time.time()
+                self._push_notice("Лимит активного аккаунта исчерпан, но свободных аккаунтов нет", "warn")
+            return
+        # Highest remaining score wins; on a tie prefer the earlier-added account.
+        best = max(candidates, key=lambda p: (int(p["usage"].get("score") or 0), -float(p.get("added_at") or 0)))
+        log(
+            f"auto-switch: active {ap.get('email')} exhausted; best candidate {best.get('email')} "
+            f"score={best['usage'].get('score')}"
+        )
+        self._push_notice(
+            f"Лимит {ap.get('email') or 'активного аккаунта'} исчерпан — переключаю на {best.get('email') or 'резервный'}",
+            "warn",
+        )
+        self.request_switch(best["id"], "auto")
+
+    # ------------------------------------------------------------------ tray / panel controls
+    def _eval_ui(self, expr: str) -> None:
+        cdp = self.cdp
+        if cdp is None:
+            self._push_notice("Окно Codex не подключено", "warn")
+            return
+        try:
+            cdp.evaluate(expr, timeout=5)
+        except Exception as e:
+            log(f"ui eval failed: {e}")
+
+    def toggle_panel(self) -> None:
+        self._eval_ui("window.__codexSwitcherTogglePanel && window.__codexSwitcherTogglePanel()")
+
+    def reset_pill_position(self) -> None:
+        self._eval_ui("window.__codexSwitcherResetPos && window.__codexSwitcherResetPos()")
+
+    def tray_refresh_usage(self) -> None:
+        if self.usage:
+            self.usage.force_all_now()
+        log("tray: manual usage refresh requested")
+
+    def set_auto_switch(self, value: bool) -> None:
+        self.store.set_auto_switch(bool(value))
+        log(f"auto-switch -> {bool(value)}")
+        self.ui_check_next = 0.0
+        self._push_state(force=True)
+
+    def set_show_pill(self, value: bool) -> None:
+        value = bool(value)
+        try:
+            self.store.update_settings(show_pill=value)
+        except Exception as e:
+            log(f"show_pill: could not save setting: {e}")
+        log(f"show_pill -> {value}")
+        if not value:
+            if self.cdp is not None:
+                try:
+                    self.cdp.evaluate("window.__codexSwitcherDestroy && window.__codexSwitcherDestroy()", timeout=5)
+                except Exception as e:
+                    log(f"show_pill: destroy failed: {e}")
+        else:
+            self.last_sig = None
+            self.ui_check_next = 0.0
+            if self.cdp is not None:
+                try:
+                    self._ensure_ui_and_push(time.time())
+                except Exception as e:
+                    log(f"show_pill: re-inject failed: {e}")
+
+    def show_window(self) -> None:
+        cb = self.on_show_window
+        if cb is None:
+            return
+        try:
+            cb()
+        except Exception as e:
+            log(f"show_window failed: {e}")
+
+    def quit_app(self) -> None:
+        log("quit requested")
+        self.stop()
+
+    def open_login_browser(self) -> bool:
+        if self.login is None:
+            self._push_notice("Окно входа уже закрыто", "warn")
+            return False
+        try:
+            self.login.open_browser()
+        except Exception as e:
+            log(f"login: open browser failed: {e}")
+            return False
+        return True
+
+    def cancel_login(self) -> bool:
+        if self.login_cancel_event is None:
+            return False
+        self.login_cancel_event.set()
+        log("login cancel requested")
+        return True
+
+    def gui_state(self) -> dict[str, Any]:
+        """State snapshot for the desktop window: page state + connection/settings details."""
+        state = self.build_state()
+        try:
+            app_running = bool(app_processes())
+        except Exception:
+            app_running = False
+        try:
+            manual_port = str(self.store.get_setting("cdp_port_mode", "auto")) == "manual"
+        except Exception:
+            manual_port = False
+        login_url = None
+        if self.login is not None:
+            login_url = getattr(self.login, "auth_url", None)
+        busy = state.get("busy") or {}
+        state["connection"] = {
+            "attached": self.cdp is not None,
+            "app_running": app_running,
+            "port": self.port,
+            "manual_port": manual_port,
+            "ever_attached": bool(getattr(self, "ever_attached", False)),
+        }
+        state["settings"] = {
+            "show_pill": self._show_pill_enabled(),
+            "launch_app_on_start": bool(self.store.get_setting("launch_app_on_start", True)),
+        }
+        state["login"] = {
+            "active": bool(busy.get("kind") == "login"),
+            "url": login_url,
+        }
+        return state
+
+    def open_codex(self) -> None:
+        if focus_app_window():
+            return
+        try:
+            appdir = find_app()
+            if not appdir:
+                log("tray: OpenAI.Codex package not found")
+                return
+            self.grace_until = time.time() + 24.0
+            p = launch_app(appdir, self.port)
+            self.no_cdp_since = None
+            log(f"tray: launched Codex pid={p.pid} port={self.port}")
+        except Exception as e:
+            log(f"tray: launch Codex failed: {e}")
+
+    def _update_tray_tip(self) -> None:
+        tray = getattr(self, "tray", None)
+        if tray is None:
+            return
+        try:
+            state = self.last_state or self.build_state()
+            active = next((p for p in state.get("profiles") or [] if p.get("active")), None)
+            if active:
+                who = active.get("email") or active.get("id") or "аккаунт"
+                if active.get("exhausted"):
+                    tail = "лимит исчерпан"
+                elif active.get("has_usage"):
+                    tail = f"осталось {active.get('score', 0)}%"
+                else:
+                    tail = "лимиты неизвестны"
+                tip = f"Codex: {who} — {tail}"
+            else:
+                tip = "Codex: аккаунт не выбран"
+            if not state.get("auto_switch"):
+                tip += " · авто выкл"
+            tray.set_tooltip(tip)
+        except Exception:
+            pass
+
+    # ------------------------------------------------------------------ main tick
+    def tick(self) -> None:
+        t = time.time()
+        try:
+            if SHOW_WINDOW_FLAG.exists():
+                SHOW_WINDOW_FLAG.unlink()
+                self.show_window()
+        except Exception:
+            pass
+        if self.cdp is not None:
+            try:
+                events = self.cdp.drain()
+                if events:
+                    self._process_events(events)
+                self._maybe_finish_switch(t)
+                if t >= self.ui_check_next:
+                    self._ensure_ui_and_push(t)
+                    self.ui_check_next = t + 0.6
+            except Exception as e:
+                log(f"CDP connection lost: {type(e).__name__}: {str(e)[:120]}")
+                self._drop_cdp()
+        else:
+            self._maybe_finish_switch(t)
+            if self.busy is not None and self.busy.get("kind") == "switch":
+                # During a switch wait for the page; never relaunch on our own here.
+                target = pick_page(cdp_targets(self.port, timeout=0.25))
+                if target:
+                    self._try_attach(target)
+            else:
+                target = pick_page(cdp_targets(self.port, timeout=0.25))
+                if target:
+                    self._try_attach(target)
+                else:
+                    self._manage_app_processes(t)
+        if t >= self.next_sync:
+            try:
+                self.sync_active_auth()
+            except Exception as e:
+                log(f"sync_active_auth error: {e}")
+            self.next_sync = t + 4.0
+        try:
+            self._maybe_auto_switch()
+        except Exception:
+            log("auto-switch error: " + traceback.format_exc()[:600])
+        if self.tray is not None and t >= self.next_tray:
+            self._update_tray_tip()
+            self.next_tray = t + 2.0
+
+    def run(self) -> None:
+        log("=== Codex Account Switcher starting ===")
+        try:
+            from .tray import Tray
+
+            self.tray = Tray(self)
+            self.tray.start()
+            log("tray: started")
+        except Exception as e:
+            self.tray = None
+            log(f"tray: unavailable ({e})")
+        self.usage = UsageMonitor(self)
+        self.usage.start()
+        self.startup_launch()
+        log("manager loop ready")
+        try:
+            while not self.stop_event.is_set():
+                try:
+                    self.tick()
+                except Exception:
+                    log("tick error: " + traceback.format_exc()[:900])
+                time.sleep(0.12)
+        except KeyboardInterrupt:
+            log("manager stopped (Ctrl+C)")
+        finally:
+            self.stop()
+
+    def stop(self) -> None:
+        if self._stopping:
+            return
+        self._stopping = True
+        self.stop_event.set()
+        show_cb = self.on_quit_gui
+        self.on_quit_gui = None
+        if show_cb is not None:
+            try:
+                show_cb()
+            except Exception:
+                pass
+        tray = getattr(self, "tray", None)
+        if tray is not None:
+            try:
+                tray.stop()
+            except Exception:
+                pass
+            self.tray = None
+        if self.usage:
+            self.usage.stop()
+        self._drop_cdp()
+
+
+# ============================================================================ entry point
+
+
+def _acquire_single_instance() -> Any | None:
+    ensure_dirs()
+    f = open(INSTANCE_LOCK, "a+b")
+    try:
+        f.seek(0, os.SEEK_END)
+        if f.tell() == 0:
+            f.write(b"0")
+            f.flush()
+        f.seek(0)
+        msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        return f
+    except OSError:
+        f.close()
+        return None
+
+
+def _cleanup_old_tmp() -> None:
+    try:
+        ensure_dirs()
+        cutoff = time.time() - 3600
+        for p in TMP_DIR.iterdir():
+            try:
+                if p.is_dir() and (p.name.startswith("login-") or p.name.startswith("refresh-")) and p.stat().st_mtime < cutoff:
+                    shutil.rmtree(p, ignore_errors=True)
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+
+def main() -> int:
+    lock = _acquire_single_instance()
+    if lock is None:
+        # Second launch: ask the running instance to bring its window up.
+        try:
+            ensure_dirs()
+            SHOW_WINDOW_FLAG.write_text(str(time.time()), encoding="utf-8")
+        except Exception:
+            pass
+        log("another manager instance is already running; asked it to show the window")
+        return 0
+    try:
+        rotate_log_if_large()
+        _cleanup_old_tmp()
+        try:
+            if SHOW_WINDOW_FLAG.exists():
+                SHOW_WINDOW_FLAG.unlink()
+        except Exception:
+            pass
+        manager = Manager()
+        mgr_thread = threading.Thread(target=manager.run, name="manager", daemon=True)
+        mgr_thread.start()
+        try:
+            from .gui import run_gui
+
+            run_gui(manager)
+        except Exception:
+            log("gui failed to start: " + traceback.format_exc()[:1200])
+        if not manager.stop_event.is_set():
+            # GUI unavailable: keep the tray daemon alive until an exit signal.
+            log("gui not running; staying in tray-only mode")
+            try:
+                while not manager.stop_event.wait(0.5):
+                    pass
+            except KeyboardInterrupt:
+                pass
+        manager.stop()
+        mgr_thread.join(timeout=5.0)
+    except Exception:
+        log("fatal: " + traceback.format_exc()[:2000])
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
