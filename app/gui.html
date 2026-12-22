@@ -207,6 +207,9 @@
     user-select: text; font-variant-numeric: tabular-nums;
   }
   .port-input:focus { border-color: var(--blue); box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.16); }
+  .inapp-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 10px; }
+  .inapp-grid .wide { grid-column: 1 / -1; }
+  .inapp-grid .field-hidden { display: none; }
   .linkrow { display: flex; flex-wrap: wrap; gap: 4px; padding: 8px 8px; border-top: 1px solid var(--line); }
 
   .switch {
@@ -289,6 +292,30 @@
       <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg>
       <span>Открыть Codex</span>
     </button>
+  </div>
+
+  <div class="card" id="inappCard">
+    <div class="srow srow-col">
+      <div class="srow-title">Вход в приложении — без браузера</div>
+      <div class="srow-hint">Данные вводятся автоматически в изолированном окне входа. Пароль, Google и телефон поддерживаются.</div>
+      <div class="inapp-grid">
+        <select class="port-input" id="iaMode">
+          <option value="password">Email + пароль</option>
+          <option value="google">Google</option>
+        </select>
+        <select class="port-input" id="iaSms">
+          <option value="manual">Телефон: вручную</option>
+          <option value="5sim">Телефон: 5sim</option>
+          <option value="smsactivate">Телефон: sms-activate</option>
+        </select>
+        <input class="port-input ia-pw" id="iaEmail" placeholder="Email" autocomplete="off" spellcheck="false">
+        <input class="port-input ia-pw" id="iaPassword" type="password" placeholder="Пароль">
+        <input class="port-input ia-google field-hidden" id="iaGEmail" placeholder="Google email" autocomplete="off" spellcheck="false">
+        <input class="port-input ia-google field-hidden" id="iaGPassword" type="password" placeholder="Google пароль">
+        <input class="port-input wide" id="iaSmsKey" placeholder="SMS API-ключ (если нужен)" autocomplete="off">
+        <button class="btn primary wide" id="btnInApp">Войти в приложении</button>
+      </div>
+    </div>
   </div>
 
   <div class="section-title"><span>Аккаунты</span><span class="count" id="count">0</span></div>
@@ -609,6 +636,29 @@
     });
 
     $('btnAdd').addEventListener('click', function () { act('add_account'); });
+
+    $('iaMode').addEventListener('change', function () {
+      var g = $('iaMode').value === 'google';
+      document.querySelectorAll('.ia-pw').forEach(function (el) { el.classList.toggle('field-hidden', g); });
+      document.querySelectorAll('.ia-google').forEach(function (el) { el.classList.toggle('field-hidden', !g); });
+    });
+    $('btnInApp').addEventListener('click', function () {
+      var mode = $('iaMode').value;
+      call('add_account_inapp',
+        $('iaEmail').value.trim(),
+        $('iaPassword').value,
+        mode,
+        $('iaGEmail').value.trim(),
+        $('iaGPassword').value,
+        '',
+        $('iaSms').value,
+        $('iaSmsKey').value.trim()
+      ).then(function (res) {
+        if (res && res.ok === false) showToast(res.message || 'Не удалось начать вход', 'error');
+        else showToast('Открываю окно входа…', 'info');
+        refresh();
+      }).catch(function () { showToast('Нет связи с менеджером', 'error'); });
+    });
     $('btnRefresh').addEventListener('click', function () {
       refreshSpinUntil = Date.now() + 900;
       renderToolbar();

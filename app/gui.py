@@ -55,6 +55,35 @@ class GuiApi:
         self._mgr.start_login()
         return {"ok": True}
 
+    def add_account_inapp(
+        self,
+        email: str = "",
+        password: str = "",
+        mode: str = "password",
+        google_email: str = "",
+        google_password: str = "",
+        phone: str = "",
+        sms_provider: str = "manual",
+        sms_api_key: str = "",
+    ) -> dict[str, Any]:
+        mode = "google" if str(mode).lower() == "google" else "password"
+        if mode == "password" and not (email and password):
+            return {"ok": False, "message": "Введите email и пароль"}
+        if mode == "google" and not (google_email and google_password):
+            return {"ok": False, "message": "Введите Google email и пароль"}
+        creds = {
+            "email": email,
+            "password": password,
+            "mode": mode,
+            "google_email": google_email,
+            "google_password": google_password,
+            "phone": phone or "auto",
+            "sms_provider": sms_provider or "manual",
+            "sms_api_key": sms_api_key,
+        }
+        self._mgr.start_login(creds)
+        return {"ok": True}
+
     def open_login_url(self) -> dict[str, Any]:
         ok = self._mgr.open_login_browser()
         return {"ok": bool(ok), "message": "" if ok else "Окно входа уже закрыто"}

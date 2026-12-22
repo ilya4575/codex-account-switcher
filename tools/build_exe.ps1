@@ -22,6 +22,7 @@ python -m PyInstaller `
     --name CodexAccountSwitcher `
     --icon "app\assets\icon.ico" `
     --add-data "app\switcher_ui.js;app" `
+    --add-data "app\login_autofill.js;app" `
     --add-data "app\gui.html;app" `
     --add-data "app\assets\icon.ico;app\assets" `
     --hidden-import app.tray `

@@ -59,6 +59,8 @@ from .common import (
     read_auth_file,
     rotate_log_if_large,
 )
+from .inapp_login import InAppLogin
+from .sms import SmsError, make_provider
 from .store import ProfileStore
 from .upstream import (
     AccessBlocked,
@@ -269,6 +271,8 @@ class Manager:
         self.op_lock = threading.Lock()
         self.login: ChatGptLogin | None = None
         self.login_cancel_event: threading.Event | None = None
+        self.inapp: InAppLogin | None = None
+        self.login_credentials: dict[str, Any] | None = None
         self.usage: UsageMonitor | None = None
 
         self.grace_until = 0.0
@@ -952,7 +956,7 @@ class Manager:
             log("switch timed out")
 
     # ------------------------------------------------------------------ add account (OAuth login)
-    def start_login(self) -> None:
+    def start_login(self, credentials: dict[str, Any] | None = None) -> None:
         if self.busy is not None:
             self._push_notice("Дождитесь завершения текущей операции", "warn")
             return
@@ -963,14 +967,18 @@ class Manager:
             self._push_notice("Дождитесь завершения текущей операции", "warn")
             return
         try:
-            self._set_busy({"kind": "login", "text": "Ожидание входа в браузере…", "started": time.time()})
+            creds = credentials if isinstance(credentials, dict) else None
+            self.login_credentials = creds
+            in_app = bool(creds and creds.get("mode") in ("password", "google"))
+            text = "Вход в приложении…" if in_app else "Ожидание входа в браузере…"
+            self._set_busy({"kind": "login", "text": text, "started": time.time()})
             cancel = threading.Event()
             self.login_cancel_event = cancel
             login = ChatGptLogin()
             self.login = login
             self.ui_check_next = 0.0
-            log("login: starting browser OAuth flow")
-            threading.Thread(target=self._do_login, args=(login, cancel), daemon=True, name="login-worker").start()
+            log("login: starting OAuth flow (" + ("in-app" if in_app else "browser") + ")")
+            threading.Thread(target=self._do_login, args=(login, cancel, creds), daemon=True, name="login-worker").start()
         except Exception as e:
             self.login = None
             self.login_cancel_event = None
@@ -981,12 +989,42 @@ class Manager:
                 pass
             self._push_notice("Не удалось запустить вход: " + _short_error(e), "error")
 
-    def _do_login(self, login: ChatGptLogin, cancel: threading.Event) -> None:
+    def _on_inapp_event(self, kind: str, payload: Any) -> None:
+        """Progress from the in-app login panel -> notices and UI refresh."""
+        self.ui_check_next = 0.0
+        if kind == "phone_ready":
+            self._push_notice(f"Телефон получен: {payload} — ввожу номер", "info")
+        elif kind == "code_ready":
+            self._push_notice("SMS-код получен — ввожу", "good")
+        elif kind == "phone_manual":
+            self._push_notice("Введите номер телефона в окне входа", "warn")
+        elif kind == "code_manual":
+            self._push_notice("Введите SMS-код в окне входа", "warn")
+        elif kind == "sms_error":
+            self._push_notice("SMS-провайдер: " + str(payload)[:120], "error")
+        elif kind == "captcha":
+            self._push_notice("Нужна проверка «я не робот» — пройдите её в окне входа", "warn")
+        elif kind == "google_blocked":
+            self._push_notice("Google отклонил вход в этом окне — используйте вход по паролю", "warn")
+        elif kind == "error":
+            self._push_notice("Вход в приложении: " + str(payload)[:140], "error")
+
+    def _do_login(self, login: ChatGptLogin, cancel: threading.Event, creds: dict[str, Any] | None = None) -> None:
         try:
             url = login.start()
-            log("login: OAuth URL ready; opening browser")
-            login.open_browser()
             self.ui_check_next = 0.0
+            if creds and creds.get("mode") in ("password", "google"):
+                try:
+                    sms = make_provider(creds)
+                except SmsError as e:
+                    sms = None
+                    log(f"login: sms provider unavailable: {e}")
+                self.inapp = InAppLogin(creds, sms=sms, on_event=self._on_inapp_event)
+                self.inapp.start(url)
+                log("login: in-app login panel opened")
+            else:
+                log("login: OAuth URL ready; opening browser")
+                login.open_browser()
             auth = login.wait(timeout=300.0, cancel_event=cancel)
             if auth is None:
                 self._push_notice("Вход отменён", "info")
@@ -1028,6 +1066,13 @@ class Manager:
             log("login crashed: " + traceback.format_exc()[:900])
             self._push_notice("Ошибка входа: " + _short_error(e), "error")
         finally:
+            if self.inapp is not None:
+                try:
+                    self.inapp.close()
+                except Exception:
+                    pass
+                self.inapp = None
+            self.login_credentials = None
             try:
                 login.close()
             except Exception:
@@ -1171,6 +1216,11 @@ class Manager:
         if self.login_cancel_event is None:
             return False
         self.login_cancel_event.set()
+        if self.inapp is not None:
+            try:
+                self.inapp.close()
+            except Exception:
+                pass
         log("login cancel requested")
         return True
 
