@@ -147,6 +147,7 @@ class InAppLogin:
             proxy = ""
         args = [
             browser,
+            "--headless=new",
             f"--app={auth_url}",
             f"--remote-debugging-port={self.port}",
             "--remote-allow-origins=*",
@@ -157,6 +158,8 @@ class InAppLogin:
             "--no-first-run",
             "--no-default-browser-check",
             "--disable-features=Translate,MediaRouter",
+            "--disable-gpu",
+            "--hide-scrollbars",
             "--window-size=520,780",
         ]
         if proxy:
@@ -205,10 +208,17 @@ class InAppLogin:
             self.cdp.call("Page.addScriptToEvaluateOnNewDocument", {"source": boot}, timeout=6)
         except Exception as e:
             log(f"inapp-login: addScript failed: {e}")
-        try:
-            self.cdp.evaluate(boot, timeout=10)
-        except Exception:
-            pass
+        start_url = str((target or {}).get("url") or "")
+        if not start_url or start_url in ("about:blank", "chrome://newtab/", "edge://newtab/"):
+            try:
+                self.cdp.call("Page.navigate", {"url": auth_url}, timeout=6)
+            except Exception as e:
+                log(f"inapp-login: navigate failed: {e}")
+        else:
+            try:
+                self.cdp.evaluate(boot, timeout=10)
+            except Exception:
+                pass
         self.on_event("opened", None)
         log(f"inapp-login: panel up on port {self.port}")
 
