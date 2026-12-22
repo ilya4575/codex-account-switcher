@@ -572,6 +572,104 @@ def test_login_error_path() -> None:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_windowless_login() -> None:
+    m = bare_manager(StubStore([], None))
+    m.login_inapp = True
+    m.login_manual = False
+    m.login_error = None
+    m.login_hint = ""
+    m.ui_check_next = 0.0
+    m.busy = {"kind": "login", "text": "Вход в аккаунт в фоне…"}
+
+    class DummyInapp:
+        closed = 0
+
+        def close(self):
+            self.closed += 1
+
+    class DummyLogin:
+        auth_url = "https://auth.openai.com/x"
+        opened = 0
+
+        def open_browser(self):
+            self.opened += 1
+
+    class DummyTray:
+        def __init__(self):
+            self.notes = []
+
+        def notify(self, text, level="info"):
+            self.notes.append((text, level))
+
+    inapp = DummyInapp()
+    login = DummyLogin()
+    tray = DummyTray()
+    m.inapp = inapp
+    m.login = login
+    m.tray = tray
+    gs = m.gui_state()
+    check(
+        "windowless login state exposes inapp status",
+        gs["login"]["active"] and gs["login"]["inapp"] and not gs["login"]["manual"],
+        str(gs["login"]),
+    )
+    m._on_inapp_event("captcha", None)
+    check("captcha closes headless browser", inapp.closed == 1 and m.inapp is None and not m.login_inapp)
+    check("captcha switches to manual browser fallback", m.login_manual is True and "браузере" in m.login_hint)
+    check(
+        "manual step pushes notice with browser hint",
+        bool(m.notice) and "браузере" in m.notice["text"] and m.notice["level"] == "warn",
+        str(m.notice),
+    )
+    check("manual step notifies tray", bool(tray.notes) and tray.notes[-1][1] == "warn", str(tray.notes))
+    notes_before = len(tray.notes)
+    notice_before = dict(m.notice)
+    m._on_inapp_event("phone_ready", "+10000000000")
+    check(
+        "stale events ignored after manual fallback",
+        len(tray.notes) == notes_before and m.notice == notice_before and m.login_manual is True,
+    )
+    gs = m.gui_state()
+    check("manual state visible to gui", gs["login"]["manual"] and not gs["login"]["inapp"] and bool(gs["login"]["url"]))
+    ok = m.use_browser_login()
+    check("browser fallback opens browser", ok is True and login.opened == 1 and m.login_manual is False)
+
+    # error event -> same manual browser fallback, with the error surfaced
+    err_inapp = DummyInapp()
+    m.inapp = err_inapp
+    m.login_inapp = True
+    m.login_manual = False
+    m.login_error = None
+    m.busy = {"kind": "login", "text": "Вход в аккаунт в фоне…"}
+    m._on_inapp_event("error", "фоновый браузер не запустился")
+    check(
+        "headless error falls back to browser",
+        err_inapp.closed == 1
+        and m.inapp is None
+        and not m.login_inapp
+        and m.login_manual
+        and "не запустился" in (m.login_error or "")
+        and "браузере" in m.login_hint,
+        f"{m.login_manual} {m.login_error} {m.login_hint}",
+    )
+    check(
+        "headless error notifies tray as error",
+        bool(tray.notes) and tray.notes[-1][1] == "error" and "браузере" in m.notice["text"],
+        str(tray.notes[-1:]),
+    )
+    gs = m.gui_state()
+    check("error state visible to gui", gs["login"]["manual"] and bool(gs["login"]["error"]))
+
+    m.inapp = DummyInapp()
+    m.login_inapp = True
+    ev = threading.Event()
+    m.login_cancel_event = ev
+    check(
+        "cancel closes windowless login",
+        m.cancel_login() is True and ev.is_set() and m.inapp is None and not m.login_inapp,
+    )
+
+
 def test_network_errors() -> None:
     import requests
 
@@ -699,7 +797,15 @@ def test_tray_and_port() -> None:
     p = common.pick_free_port()
     check("dynamic port in range", 1024 < p < 65536 and common.port_is_free(p))
     check("tray module constructs command", "run_switcher.py" in tray.startup_command() or tray.startup_command().startswith('"'))
-    check("tray has lifecycle api", all(hasattr(tray.Tray, n) for n in ("start", "stop", "set_tooltip", "_show_menu")))
+    check("tray has lifecycle api", all(hasattr(tray.Tray, n) for n in ("start", "stop", "set_tooltip", "_show_menu", "notify")))
+    check("tray notification constants", tray.NIF_INFO == 0x10 and tray.NIIF_WARNING == 0x2)
+    t = object.__new__(tray.Tray)
+    t._lock = threading.Lock()
+    t._last_notify_text = ""
+    t._last_notify_ts = 0.0
+    t._added = False
+    t._hwnd = 0
+    check("tray notify is safe without icon", t.notify("x") is False)
     check("tray icon present", (common.APP_DIR / "assets" / "icon.ico").exists())
     check("ui drag helpers exported", "function onPillPointerDown" in (common.APP_DIR / "switcher_ui.js").read_text(encoding="utf-8"))
     check("ui reset position exported", "__codexSwitcherResetPos" in (common.APP_DIR / "switcher_ui.js").read_text(encoding="utf-8"))
@@ -755,7 +861,7 @@ def test_gui_state() -> None:
     gs = m.gui_state()
     check("gui state connection block", set(gs["connection"]) >= {"attached", "app_running", "port", "manual_port", "ever_attached"})
     check("gui state settings block", gs["settings"]["show_pill"] is True and "launch_app_on_start" in gs["settings"])
-    check("gui state login block", gs["login"] == {"active": False, "url": None})
+    check("gui state login block", gs["login"] == {"active": False, "url": None, "inapp": False, "manual": False, "error": "", "hint": ""})
     check("gui state route block", "route" in gs and "label" in gs["route"] and "mode" in gs["route"])
     check("gui state keeps accounts", gs["count"] == 2 and gs["profiles"][0]["email"] == "a@example.com")
 
@@ -799,6 +905,22 @@ def test_gui_state() -> None:
     check("gui html present and wired", "pywebview.api" in html and "set_show_pill" in html and "set_cdp_port" in html)
     check("gui html route controls", all(x in html for x in ("routeMode", "routeHint", "set_upstream_proxy", "btnRouteApply")))
     check(
+        "gui html has no login window or screencast",
+        all(x not in html for x in ("inappModal", "inappImg", "login_frame", "login_input", "renderLoginModal", "btnTryBrowser")),
+    )
+    check(
+        "gui html keeps browser fallback button",
+        all(x in html for x in ("btnOpenLogin", "Открыть в браузере", "loginBanner", "loginTitle")),
+    )
+    mod_src = (common.APP_DIR / "gui.py").read_text(encoding="utf-8")
+    check("gui api has no frame/input bridge", "def login_frame" not in mod_src and "def login_input" not in mod_src)
+    inapp_src = (common.APP_DIR / "inapp_login.py").read_text(encoding="utf-8")
+    check(
+        "inapp login is windowless headless",
+        "--headless=new" in inapp_src
+        and all(x not in inapp_src for x in ("startScreencast", "screencastFrame", "get_frame", "has_frame", "queue_input", "screenshot")),
+    )
+    check(
         "gui module api methods",
         all(
             hasattr(gui_mod.GuiApi, n)
@@ -838,6 +960,7 @@ def main() -> int:
         test_auto_switch,
         test_expired_guard,
         test_login_error_path,
+        test_windowless_login,
         test_network_errors,
         test_netfix_route,
         test_reconcile,

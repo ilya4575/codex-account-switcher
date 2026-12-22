@@ -86,7 +86,7 @@ class GuiApi:
 
     def open_login_url(self) -> dict[str, Any]:
         ok = self._mgr.open_login_browser()
-        return {"ok": bool(ok), "message": "" if ok else "Окно входа уже закрыто"}
+        return {"ok": bool(ok), "message": "" if ok else "Вход уже завершён"}
 
     def cancel_login(self) -> dict[str, Any]:
         self._mgr.cancel_login()
@@ -94,25 +94,7 @@ class GuiApi:
 
     def use_browser_login(self) -> dict[str, Any]:
         ok = self._mgr.use_browser_login()
-        return {"ok": bool(ok), "message": "" if ok else "Окно входа уже закрыто"}
-
-    def login_frame(self) -> dict[str, Any]:
-        frame = self._mgr.login_frame()
-        if not frame or not frame.get("seq"):
-            return {"ok": True, "seq": 0}
-        frame["ok"] = True
-        return frame
-
-    def login_input(self, item: Any) -> dict[str, Any]:
-        if isinstance(item, str):
-            try:
-                import json
-
-                item = json.loads(item)
-            except Exception:
-                return {"ok": False}
-        ok = self._mgr.login_input(item)
-        return {"ok": bool(ok)}
+        return {"ok": bool(ok), "message": "" if ok else "Вход уже завершён"}
 
     # ----- updates
     def check_updates(self) -> dict[str, Any]:

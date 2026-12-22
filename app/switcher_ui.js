@@ -404,9 +404,9 @@
     if (busy) {
       if (busy.kind === 'login') {
         html += '<div class="banner info"><div class="spinner"></div><div class="banner-body">' +
-          '<div class="banner-title">Ожидание входа в браузере…</div>' +
-          '<div class="banner-sub">Войдите в аккаунт ChatGPT в открывшемся окне браузера. Токены сохранятся автоматически.</div>' +
-          '<div class="banner-actions"><button class="small-btn primary" data-action="login_open_url">Открыть ссылку ещё раз</button>' +
+          '<div class="banner-title">Вход в аккаунт…</div>' +
+          '<div class="banner-sub">Данные вводятся автоматически в фоне. Если понадобится браузер — нажмите «Открыть в браузере».</div>' +
+          '<div class="banner-actions"><button class="small-btn primary" data-action="login_open_url">Открыть в браузере</button>' +
           '<button class="small-btn" data-action="login_cancel">Отмена</button></div>' +
           '</div></div>';
       } else if (busy.kind === 'switch') {
@@ -504,7 +504,7 @@
     var scrollTop = refs.list.scrollTop;
     var profiles = state.profiles || [];
     if (!profiles.length) {
-      refs.list.innerHTML = '<div class="empty"><div class="empty-title">Пока нет аккаунтов</div><div class="empty-sub">Нажмите «Добавить аккаунт», чтобы войти через браузер.</div></div>';
+      refs.list.innerHTML = '<div class="empty"><div class="empty-title">Пока нет аккаунтов</div><div class="empty-sub">Нажмите «Добавить аккаунт», чтобы войти.</div></div>';
     } else {
       var html = '';
       for (var i = 0; i < profiles.length; i++) html += renderCard(profiles[i]);
@@ -516,9 +516,9 @@
     var switchBusy = busy && busy.kind === 'switch';
     var limitReached = profiles.length >= (state.max_accounts || MAX_ACCOUNTS);
     var addDisabled = loginBusy || switchBusy || limitReached || pendingAdd || !!pendingSwitch;
-    var addLabel = pendingAdd && !loginBusy ? 'Открываю браузер…' : loginBusy ? 'Ожидание входа…' : 'Добавить аккаунт';
+    var addLabel = pendingAdd && !loginBusy ? 'Открываю браузер…' : loginBusy ? 'Идёт вход…' : 'Добавить аккаунт';
     var note = limitReached ? 'Достигнут лимит ' + (state.max_accounts || MAX_ACCOUNTS) + ' аккаунтов' :
-      'Вход через браузер · токены шифруются DPAPI · до ' + (state.max_accounts || MAX_ACCOUNTS) + ' аккаунтов';
+      'Вход в аккаунт · токены шифруются DPAPI · до ' + (state.max_accounts || MAX_ACCOUNTS) + ' аккаунтов';
     refs.foot.innerHTML = '<button class="add-btn" data-action="add_account"' + (addDisabled ? ' disabled' : '') + '>' +
       '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>' +
       esc(addLabel) + '</button><div class="foot-note">' + esc(note) + '</div>';

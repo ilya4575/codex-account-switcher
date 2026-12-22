@@ -33,7 +33,9 @@ WM_LBUTTONDBLCLK = 0x0203
 WM_RBUTTONUP = 0x0205
 
 NIM_ADD, NIM_MODIFY, NIM_DELETE = 0, 1, 2
-NIF_MESSAGE, NIF_ICON, NIF_TIP = 0x1, 0x2, 0x4
+NIF_MESSAGE, NIF_ICON, NIF_TIP, NIF_INFO = 0x1, 0x2, 0x4, 0x10
+NIIF_INFO, NIIF_WARNING, NIIF_ERROR = 0x1, 0x2, 0x3
+NIIF_RESPECT_QUIET_TIME = 0x80
 
 MF_STRING = 0x0
 MF_POPUP = 0x10
@@ -276,6 +278,8 @@ class Tray:
         self._tip = ""
         self._added = False
         self._last_left = 0.0
+        self._last_notify_text = ""
+        self._last_notify_ts = 0.0
 
     # ----- lifecycle
     def start(self) -> None:
@@ -301,6 +305,36 @@ class Tray:
             added = self._added
         if hwnd and added:
             self._modify_tip(text)
+
+    # ----- notifications (Windows toast/balloon from the tray icon)
+    def notify(self, text: str, level: str = "info", title: str = "Codex Account Switcher") -> bool:
+        """Show a Windows notification. Safe to call from any thread; no-op without a tray icon."""
+        text = (text or "").strip()
+        if not text:
+            return False
+        now = time.time()
+        with self._lock:
+            if text == self._last_notify_text and now - self._last_notify_ts < 4.0:
+                return False
+            self._last_notify_text = text
+            self._last_notify_ts = now
+            added = self._added
+            hwnd = self._hwnd
+        if not added or not hwnd:
+            return False
+        flags = NIIF_ERROR if level == "error" else (NIIF_WARNING if level == "warn" else NIIF_INFO)
+        try:
+            nid = self._nid(NIF_INFO)
+            nid.szInfo = text[:255]
+            nid.szInfoTitle = title[:63]
+            nid.dwInfoFlags = flags | NIIF_RESPECT_QUIET_TIME
+            ok = shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(nid))
+            if not ok:
+                log(f"tray: notify failed: {ctypes.get_last_error()}")
+            return bool(ok)
+        except Exception as e:
+            log(f"tray: notify error: {e}")
+            return False
 
     # ----- thread
     def _run(self) -> None:

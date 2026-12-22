@@ -317,6 +317,7 @@ class Manager:
         self.inapp: InAppLogin | None = None
         self.login_credentials: dict[str, Any] | None = None
         self.login_inapp = False
+        self.login_manual = False
         self.login_error: str | None = None
         self.login_hint: str = ""
         self.usage: UsageMonitor | None = None
@@ -450,6 +451,12 @@ class Manager:
             self.notice = {"id": self.notice_seq, "text": text, "level": level, "ts": now()}
         self.ui_check_next = 0.0
         log(f"notice: {text}")
+        tray = getattr(self, "tray", None)
+        if tray is not None:
+            try:
+                tray.notify(text, level)
+            except Exception as e:
+                log(f"tray: notify failed: {e}")
 
     def _get_busy(self) -> dict[str, Any] | None:
         with self.busy_lock:
@@ -776,9 +783,9 @@ class Manager:
             self.start_login()
         elif typ == "login_open_url":
             if self.login is not None:
-                self.login.open_browser()
+                self.open_login_browser()
             else:
-                self._push_notice("Окно входа уже закрыто", "warn")
+                self._push_notice("Вход уже завершён", "warn")
         elif typ == "login_cancel":
             if self.login_cancel_event is not None:
                 self.login_cancel_event.set()
@@ -1074,17 +1081,22 @@ class Manager:
             self.login_credentials = creds
             self.login_error = None
             self.login_hint = ""
+            self.login_manual = False
             self.login_inapp = bool(creds and creds.get("mode") in ("password", "google"))
             in_app = self.login_inapp
-            text = "Вход в приложении…" if in_app else "Ожидание входа в браузере…"
+            text = "Вход в аккаунт в фоне…" if in_app else "Ожидание входа в браузере…"
             self._set_busy({"kind": "login", "text": text, "started": time.time()})
             cancel = threading.Event()
             self.login_cancel_event = cancel
             login = ChatGptLogin()
             self.login = login
             self.ui_check_next = 0.0
-            log("login: starting OAuth flow (" + ("in-app" if in_app else "browser") + ")")
+            log("login: starting OAuth flow (" + ("windowless headless" if in_app else "browser") + ")")
             threading.Thread(target=self._do_login, args=(login, cancel, creds), daemon=True, name="login-worker").start()
+            self._push_notice(
+                "Вход в аккаунт запущен в фоне — окно не открывается" if in_app else "Открываю браузер для входа",
+                "info",
+            )
         except Exception as e:
             self.login = None
             self.login_cancel_event = None
@@ -1095,12 +1107,23 @@ class Manager:
                 pass
             self._push_notice("Не удалось запустить вход: " + _short_error(e), "error")
 
+    def _stop_inapp(self) -> None:
+        inapp = self.inapp
+        self.inapp = None
+        if inapp is not None:
+            try:
+                inapp.close()
+            except Exception:
+                pass
+
     def _on_inapp_event(self, kind: str, payload: Any) -> None:
-        """Progress from the in-app login panel -> notices and UI refresh."""
+        """Progress from the windowless headless login -> status line, notices and notifications."""
+        if self.inapp is None:
+            return
         self.ui_check_next = 0.0
         hints = {
             "installed": "Открываю страницу входа…",
-            "opened": "Заполняю данные…",
+            "opened": "Заполняю данные в фоне…",
             "filled_email": "Ввожу email…",
             "filled_password": "Ввожу пароль…",
             "clicked_google": "Перехожу к Google…",
@@ -1108,32 +1131,38 @@ class Manager:
             "filled_google_password": "Ввожу Google пароль…",
             "filled_phone": "Ввожу номер телефона…",
             "filled_code": "Ввожу SMS-код…",
-            "captcha": "Пройдите проверку «я не робот» во встроенном окне",
-            "google_blocked": "Google отклонил вход — попробуйте пароль или откройте в браузере",
-            "phone_manual": "Введите номер телефона во встроенном окне",
-            "code_manual": "Введите SMS-код во встроенном окне",
+            "captcha": "Нужна проверка «я не робот» — войдите в браузере",
+            "google_blocked": "Google не пустил фоновый вход — войдите в браузере",
+            "phone_manual": "Нужен номер телефона — войдите в браузере",
+            "code_manual": "Нужен SMS-код — войдите в браузере",
         }
         if kind in hints:
             self.login_hint = hints[kind]
+        manual_kinds = {
+            "captcha": ("Нужна проверка «я не робот» — войдите в браузере", "warn"),
+            "google_blocked": ("Google не пустил фоновый вход — войдите в браузере", "warn"),
+            "phone_manual": ("Нужен номер телефона — войдите в браузере", "warn"),
+            "code_manual": ("Нужен SMS-код — войдите в браузере", "warn"),
+        }
         if kind == "error":
             self.login_error = str(payload)[:300]
-            self.login_hint = "Вход в приложении не удался"
-        if kind == "phone_ready":
+            self.login_manual = True
+            self.login_hint = "Фоновый вход не удался — войдите в браузере"
+            self.login_inapp = False
+            self._stop_inapp()
+            self._push_notice("Вход в фоне не удался: " + str(payload)[:140] + " — нажмите «Открыть в браузере»", "error")
+        elif kind in manual_kinds:
+            text, level = manual_kinds[kind]
+            self.login_manual = True
+            self.login_inapp = False
+            self._stop_inapp()
+            self._push_notice(text + " (кнопка «Открыть в браузере»)", level)
+        elif kind == "phone_ready":
             self._push_notice(f"Телефон получен: {payload} — ввожу номер", "info")
         elif kind == "code_ready":
             self._push_notice("SMS-код получен — ввожу", "good")
-        elif kind == "phone_manual":
-            self._push_notice("Введите номер телефона в окне входа", "warn")
-        elif kind == "code_manual":
-            self._push_notice("Введите SMS-код в окне входа", "warn")
         elif kind == "sms_error":
             self._push_notice("SMS-провайдер: " + str(payload)[:120], "error")
-        elif kind == "captcha":
-            self._push_notice("Нужна проверка «я не робот» — пройдите её в окне входа", "warn")
-        elif kind == "google_blocked":
-            self._push_notice("Google отклонил вход в этом окне — используйте вход по паролю", "warn")
-        elif kind == "error":
-            self._push_notice("Вход в приложении: " + str(payload)[:140], "error")
 
     def _do_login(self, login: ChatGptLogin, cancel: threading.Event, creds: dict[str, Any] | None = None) -> None:
         try:
@@ -1147,7 +1176,7 @@ class Manager:
                     log(f"login: sms provider unavailable: {e}")
                 self.inapp = InAppLogin(creds, sms=sms, on_event=self._on_inapp_event)
                 self.inapp.start(url)
-                log("login: in-app login panel opened")
+                log("login: windowless headless login started")
             else:
                 log("login: OAuth URL ready; opening browser")
                 login.open_browser()
@@ -1194,14 +1223,10 @@ class Manager:
             self.login_error = _short_error(e)
             self._push_notice("Ошибка входа: " + _short_error(e), "error")
         finally:
-            if self.inapp is not None:
-                try:
-                    self.inapp.close()
-                except Exception:
-                    pass
-                self.inapp = None
+            self._stop_inapp()
             self.login_credentials = None
             self.login_inapp = False
+            self.login_manual = False
             try:
                 login.close()
             except Exception:
@@ -1361,51 +1386,24 @@ class Manager:
 
     def open_login_browser(self) -> bool:
         if self.login is None:
-            self._push_notice("Окно входа уже закрыто", "warn")
+            self._push_notice("Вход уже завершён", "warn")
             return False
-        try:
-            self.login.open_browser()
-        except Exception as e:
-            log(f"login: open browser failed: {e}")
-            return False
-        return True
-
-    def use_browser_login(self) -> bool:
-        if self.login is None:
-            self._push_notice("Окно входа уже закрыто", "warn")
-            return False
+        self._stop_inapp()
         self.login_inapp = False
-        if self.inapp is not None:
-            try:
-                self.inapp.close()
-            except Exception:
-                pass
-            self.inapp = None
+        self.login_manual = False
+        self.login_error = None
+        self.login_hint = "Завершите вход в открытой вкладке браузера"
         try:
             self.login.open_browser()
         except Exception as e:
             log(f"login: open browser failed: {e}")
             return False
         self.ui_check_next = 0.0
-        self._push_notice("Продолжаю вход в браузере", "info")
+        self._push_notice("Открываю вход в браузере", "info")
         return True
 
-    def login_frame(self) -> dict[str, Any]:
-        try:
-            if self.inapp is None:
-                return {"seq": 0}
-            return self.inapp.get_frame()
-        except Exception:
-            return {"seq": 0}
-
-    def login_input(self, item: Any) -> bool:
-        try:
-            if self.inapp is None or not isinstance(item, dict):
-                return False
-            self.inapp.queue_input(item)
-            return True
-        except Exception:
-            return False
+    def use_browser_login(self) -> bool:
+        return self.open_login_browser()
 
     # ------------------------------------------------------------------ updates
     def check_update(self) -> dict[str, Any]:
@@ -1535,11 +1533,9 @@ class Manager:
         if self.login_cancel_event is None:
             return False
         self.login_cancel_event.set()
-        if self.inapp is not None:
-            try:
-                self.inapp.close()
-            except Exception:
-                pass
+        self._stop_inapp()
+        self.login_inapp = False
+        self.login_manual = False
         log("login cancel requested")
         return True
 
@@ -1576,10 +1572,10 @@ class Manager:
         state["login"] = {
             "active": bool(busy.get("kind") == "login"),
             "url": login_url,
-            "inapp": bool(self.login_inapp and self.inapp is not None),
-            "error": self.login_error or "",
-            "hint": self.login_hint or "",
-            "has_frame": bool(self.inapp is not None and self.inapp.has_frame()),
+            "inapp": bool(getattr(self, "login_inapp", False) and getattr(self, "inapp", None) is not None),
+            "manual": bool(getattr(self, "login_manual", False)),
+            "error": getattr(self, "login_error", None) or "",
+            "hint": getattr(self, "login_hint", None) or "",
         }
         state["version"] = APP_VERSION
         return state

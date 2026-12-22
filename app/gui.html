@@ -85,6 +85,7 @@
     animation: spin 0.8s linear infinite;
   }
   .banner.login .banner-spin { border-top-color: var(--amber); }
+  .banner.manual .banner-spin { display: none; }
   @keyframes spin { to { transform: rotate(360deg); } }
   .banner-body { flex: 1; min-width: 0; }
   .banner-title { font-size: 12.5px; font-weight: 650; }
@@ -243,22 +244,6 @@
   .toast.warn { background: #b45309; }
   .toast.error { background: #b91c1c; }
 
-  .modal { position: fixed; inset: 0; z-index: 45; background: rgba(15, 23, 42, 0.55);
-    display: flex; align-items: center; justify-content: center; padding: 14px; }
-  .modal.hidden { display: none; }
-  .modal-card { width: 100%; max-width: 470px; max-height: 100%; display: flex; flex-direction: column;
-    background: #fff; border-radius: 16px; box-shadow: 0 24px 60px rgba(15, 23, 42, 0.45); overflow: hidden; }
-  .modal-head { display: flex; align-items: center; justify-content: space-between; gap: 10px;
-    padding: 10px 12px; border-bottom: 1px solid #e5eaf3; }
-  .modal-title { font-size: 13.5px; font-weight: 700; color: #0f172a; }
-  .modal-hint { padding: 8px 14px; font-size: 11.5px; color: #64748b; background: #f6f8fc; }
-  .modal-view { flex: 1; overflow: auto; background: #0b1220; display: flex; align-items: flex-start;
-    justify-content: center; min-height: 230px; }
-  .modal-view img { display: block; width: 100%; height: auto; outline: none; cursor: default;
-    user-select: none; -webkit-user-drag: none; }
-  .modal-error { padding: 16px 14px; font-size: 12.5px; color: #7f1d1d; background: #fef2f2; }
-  .modal-error.hidden { display: none; }
-  .modal-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
   #updateText { white-space: pre-wrap; overflow: hidden; max-height: 96px; }
 </style>
 </head>
@@ -281,11 +266,11 @@
   <section class="banner login hidden" id="loginBanner">
     <div class="banner-spin"></div>
     <div class="banner-body">
-      <div class="banner-title">Вход через браузер</div>
-      <div class="banner-text" id="loginText">Завершите вход в открытой вкладке браузера.</div>
+      <div class="banner-title" id="loginTitle">Вход в аккаунт</div>
+      <div class="banner-text" id="loginText">Заполняю данные в фоне, без окон…</div>
     </div>
     <div class="banner-actions">
-      <button class="btn small" id="btnOpenLogin">Открыть вкладку</button>
+      <button class="btn small" id="btnOpenLogin">Открыть в браузере</button>
       <button class="btn small ghost" id="btnCancelLogin">Отмена</button>
     </div>
   </section>
@@ -332,8 +317,8 @@
 
   <div class="card" id="inappCard">
     <div class="srow srow-col">
-      <div class="srow-title">Вход в приложении — без браузера</div>
-      <div class="srow-hint">Данные вводятся автоматически. Если появится капча или 2FA — она откроется внутри приложения. Пароль, Google и телефон поддерживаются.</div>
+      <div class="srow-title">Вход без окон — в фоне</div>
+      <div class="srow-hint">Данные вводятся автоматически в фоне, без окон браузера. Если понадобится капча, телефон или 2FA — появится кнопка «Открыть в браузере».</div>
       <div class="inapp-grid">
         <select class="port-input" id="iaMode">
           <option value="password">Email + пароль</option>
@@ -349,7 +334,7 @@
         <input class="port-input ia-google field-hidden" id="iaGEmail" placeholder="Google email" autocomplete="off" spellcheck="false">
         <input class="port-input ia-google field-hidden" id="iaGPassword" type="password" placeholder="Google пароль">
         <input class="port-input wide" id="iaSmsKey" placeholder="SMS API-ключ (если нужен)" autocomplete="off">
-        <button class="btn primary wide" id="btnInApp">Войти в приложении</button>
+        <button class="btn primary wide" id="btnInApp">Войти в фоне</button>
       </div>
     </div>
   </div>
@@ -418,24 +403,6 @@
     <button class="btn ghost danger" id="btnQuit">Выход</button>
   </footer>
 </div>
-<div class="modal hidden" id="inappModal">
-  <div class="modal-card">
-    <div class="modal-head">
-      <div class="modal-title">Вход в аккаунт</div>
-      <button class="btn small ghost" id="btnModalCancel">Отмена</button>
-    </div>
-    <div class="modal-hint" id="inappHint">Заполняю данные…</div>
-    <div class="modal-view" id="inappView">
-      <img id="inappImg" alt="Окно входа" tabindex="0" draggable="false">
-    </div>
-    <div class="modal-error hidden" id="inappError">
-      <div id="inappErrorText"></div>
-      <div class="modal-actions">
-        <button class="btn primary small" id="btnTryBrowser">Попробовать в браузере</button>
-      </div>
-    </div>
-  </div>
-</div>
 <div class="toast" id="toast"></div>
 
 <script>
@@ -449,13 +416,6 @@
   var polling = false;
   var portFocused = false;
   var refreshSpinUntil = 0;
-  var modalOpen = false;
-  var frameTimer = null;
-  var lastFrameSeq = 0;
-  var frameW = 0;
-  var frameH = 0;
-  var dragging = false;
-  var lastMouse = 0;
   var pendingUpdate = null;
   var updateChecked = false;
   var updateDismissed = false;
@@ -590,15 +550,30 @@
     }
     if (isLogin) {
       busyBanner.classList.add('hidden');
-      if (login.inapp) {
-        loginBanner.classList.add('hidden');
+      loginBanner.classList.remove('hidden');
+      var manual = !!(login.manual || login.error);
+      loginBanner.classList.toggle('manual', manual);
+      var loginTitle = $('loginTitle');
+      var loginText = $('loginText');
+      var openBtn = $('btnOpenLogin');
+      if (manual) {
+        loginTitle.textContent = 'Нужен вход в браузере';
+        var why = login.error ? ('Фоновый вход не удался: ' + login.error) : (login.hint || 'Нужен ручной шаг');
+        loginText.textContent = why + (login.url && why.indexOf('браузере') === -1 ? ' — нажмите «Открыть в браузере».' : '');
+        openBtn.classList.add('primary');
+      } else if (login.inapp) {
+        loginTitle.textContent = 'Вход в аккаунт';
+        loginText.textContent = login.hint || 'Заполняю данные в фоне, без окон…';
+        openBtn.classList.remove('primary');
       } else {
-        loginBanner.classList.remove('hidden');
-        $('loginText').textContent = login.url
-          ? 'Завершите вход в открытой вкладке браузера. Если вкладка не открылась — нажмите «Открыть вкладку».'
+        loginTitle.textContent = 'Вход через браузер';
+        loginText.textContent = login.url
+          ? 'Завершите вход в открытой вкладке браузера. Если вкладка не открылась — нажмите «Открыть в браузере».'
           : 'Готовлю ссылку для входа…';
-        $('btnOpenLogin').disabled = !login.url;
+        openBtn.classList.remove('primary');
       }
+      openBtn.textContent = 'Открыть в браузере';
+      openBtn.disabled = !login.url;
     } else {
       loginBanner.classList.add('hidden');
       if (busy) {
@@ -626,7 +601,7 @@
     var profiles = state.profiles || [];
     $('count').textContent = String(profiles.length) + ' / ' + (state.max_accounts || 100);
     if (!profiles.length) {
-      list.innerHTML = '<div class="empty">Пока нет аккаунтов.<br>Нажмите «Добавить аккаунт» — вход откроется внутри приложения.</div>';
+      list.innerHTML = '<div class="empty">Пока нет аккаунтов.<br>Нажмите «Добавить аккаунт» — вход пройдёт в фоне, без окон.</div>';
       return;
     }
     list.innerHTML = profiles.map(accountHtml).join('');
@@ -668,126 +643,6 @@
     }
   }
 
-  function sendInput(item) {
-    var a = api();
-    if (!a) return;
-    try {
-      var p = a.login_input(item);
-      if (p && p.catch) p.catch(function () {});
-    } catch (e) {}
-  }
-
-  function mapCoords(e) {
-    var img = $('inappImg');
-    var r = img.getBoundingClientRect();
-    var w = frameW || r.width || 1;
-    var h = frameH || r.height || 1;
-    var x = (e.clientX - r.left) / (r.width || 1) * w;
-    var y = (e.clientY - r.top) / (r.height || 1) * h;
-    if (x < 0) x = 0;
-    if (x > w) x = w;
-    if (y < 0) y = 0;
-    if (y > h) y = h;
-    return { x: x, y: y };
-  }
-
-  function bindInappView() {
-    var img = $('inappImg');
-    img.addEventListener('mousedown', function (e) {
-      if (e.button !== 0 && e.button !== 2) return;
-      try { img.focus(); } catch (err) {}
-      var p = mapCoords(e);
-      dragging = true;
-      sendInput({ t: 'mouse', ev: 'mousePressed', x: p.x, y: p.y, button: e.button === 2 ? 'right' : 'left', buttons: e.button === 2 ? 2 : 1, clicks: 1 });
-      e.preventDefault();
-    });
-    img.addEventListener('mousemove', function (e) {
-      var nowMs = Date.now();
-      if (!dragging && nowMs - lastMouse < 25) return;
-      lastMouse = nowMs;
-      var p = mapCoords(e);
-      sendInput({ t: 'mouse', ev: 'mouseMoved', x: p.x, y: p.y, button: 'none', buttons: dragging ? 1 : 0, clicks: 0 });
-    });
-    window.addEventListener('mouseup', function (e) {
-      if (!dragging) return;
-      dragging = false;
-      var p = mapCoords(e);
-      sendInput({ t: 'mouse', ev: 'mouseReleased', x: p.x, y: p.y, button: 'left', buttons: 0, clicks: 1 });
-    });
-    img.addEventListener('wheel', function (e) {
-      e.preventDefault();
-      var p = mapCoords(e);
-      sendInput({ t: 'mouse', ev: 'mouseWheel', x: p.x, y: p.y, dy: e.deltaY });
-    }, { passive: false });
-    img.addEventListener('contextmenu', function (e) { e.preventDefault(); });
-    img.addEventListener('keydown', function (e) {
-      e.preventDefault();
-      var mods = (e.altKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.metaKey ? 4 : 0) | (e.shiftKey ? 8 : 0);
-      if (e.key && e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
-        sendInput({ t: 'text', text: e.key });
-        return;
-      }
-      var map = { Backspace: 8, Tab: 9, Enter: 13, Shift: 16, Control: 17, Alt: 18, Escape: 27, PageUp: 33, PageDown: 34, End: 35, Home: 36, ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40, Delete: 46 };
-      var vk = map[e.key];
-      if (vk) {
-        sendInput({ t: 'key', ev: 'rawKeyDown', key: e.key, code: e.code || '', vk: vk, mods: mods });
-        sendInput({ t: 'key', ev: 'keyUp', key: e.key, code: e.code || '', vk: vk, mods: mods });
-      }
-    });
-  }
-
-  function pollFrame() {
-    if (!modalOpen) { frameTimer = null; return; }
-    var a = api();
-    if (!a) { frameTimer = setTimeout(pollFrame, 300); return; }
-    a.login_frame().then(function (res) {
-      if (!modalOpen) return;
-      if (res && res.seq && res.seq !== lastFrameSeq && res.data) {
-        lastFrameSeq = res.seq;
-        if (res.w) frameW = res.w;
-        if (res.h) frameH = res.h;
-        $('inappImg').src = 'data:image/jpeg;base64,' + res.data;
-      }
-    }).catch(function () {}).then(function () {
-      if (modalOpen) frameTimer = setTimeout(pollFrame, 85);
-      else frameTimer = null;
-    });
-  }
-
-  function renderLoginModal() {
-    var login = (state && state.login) || {};
-    var show = !!(login.active && login.inapp);
-    var modal = $('inappModal');
-    if (!show) {
-      if (modalOpen) {
-        modalOpen = false;
-        dragging = false;
-        modal.classList.add('hidden');
-        if (frameTimer) { clearTimeout(frameTimer); frameTimer = null; }
-        lastFrameSeq = 0;
-      }
-      return;
-    }
-    modal.classList.remove('hidden');
-    var hasErr = !!login.error;
-    $('inappHint').textContent = login.hint || (hasErr ? 'Ошибка входа' : 'Заполняю данные…');
-    $('inappErrorText').textContent = hasErr ? ('Не удалось войти во встроенном окне: ' + login.error) : '';
-    $('inappError').classList.toggle('hidden', !hasErr);
-    $('inappView').style.display = hasErr ? 'none' : '';
-    if (!modalOpen) {
-      modalOpen = true;
-      lastFrameSeq = 0;
-      frameW = 0;
-      frameH = 0;
-      var img = $('inappImg');
-      img.removeAttribute('src');
-      if (!hasErr) {
-        try { img.focus(); } catch (err) {}
-        if (!frameTimer) pollFrame();
-      }
-    }
-  }
-
   function checkUpdates(auto) {
     var a = api();
     if (!a) return;
@@ -821,7 +676,6 @@
     renderToolbar();
     renderAccounts();
     renderSettings();
-    renderLoginModal();
     renderNotice();
     var fh = $('footHint');
     if (fh && state.version) fh.textContent = 'Закрытие окна сворачивает в трей — Codex и менеджер работают · v' + state.version;
@@ -913,7 +767,7 @@
         $('iaSmsKey').value.trim()
       ).then(function (res) {
         if (res && res.ok === false) showToast(res.message || 'Не удалось начать вход', 'error');
-        else showToast('Открываю окно входа…', 'info');
+        else showToast('Вхожу в аккаунт в фоне…', 'info');
         refresh();
       }).catch(function () { showToast('Нет связи с менеджером', 'error'); });
     });
@@ -928,9 +782,6 @@
     $('btnOpenLogin').addEventListener('click', function () { act('open_login_url'); });
     $('btnCancelLogin').addEventListener('click', function () { act('cancel_login'); });
 
-    bindInappView();
-    $('btnModalCancel').addEventListener('click', function () { act('cancel_login'); });
-    $('btnTryBrowser').addEventListener('click', function () { act('use_browser_login'); });
 
     $('btnUpdates').addEventListener('click', function () { checkUpdates(false); });
     $('btnDismissUpdate').addEventListener('click', function () {
