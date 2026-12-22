@@ -1409,7 +1409,7 @@ class Manager:
 
     # ------------------------------------------------------------------ updates
     def check_update(self) -> dict[str, Any]:
-        url = f"https://api.github.com/repos/{REPO_SLUG}/releases/latest"
+        url = f"https://api.github.com/repos/{REPO_SLUG}/releases?per_page=30"
         current = APP_VERSION
         try:
             r = requests.get(
@@ -1427,27 +1427,48 @@ class Manager:
             data = r.json()
         except Exception:
             return {"ok": False, "message": "Некорректный ответ GitHub", "current": current}
-        tag = str(data.get("tag_name") or "").strip()
-        latest = tag.lstrip("vV")
-        asset_url = ""
-        asset_name = ""
-        for a in data.get("assets") or []:
-            name = str(a.get("name") or "")
-            if name.lower().endswith(".exe"):
-                asset_url = str(a.get("browser_download_url") or "")
-                asset_name = name
-                break
-        has_update = bool(latest and _version_key(latest) > _version_key(current))
+        if not isinstance(data, list):
+            return {"ok": False, "message": "Некорректный ответ GitHub", "current": current}
+        best_rel: dict[str, Any] | None = None
+        best_key: tuple[int, ...] | None = None
+        best_latest = ""
+        best_asset: dict[str, Any] | None = None
+        for rel in data:
+            if not isinstance(rel, dict) or rel.get("draft"):
+                continue
+            tag = str(rel.get("tag_name") or "").strip()
+            ver = tag.lstrip("vV")
+            if not ver:
+                continue
+            exe = None
+            for a in rel.get("assets") or []:
+                if isinstance(a, dict) and str(a.get("name") or "").lower().endswith(".exe"):
+                    exe = a
+                    break
+            if exe is None:
+                continue
+            key = _version_key(ver)
+            if best_key is None or key > best_key:
+                best_key = key
+                best_rel = rel
+                best_latest = ver
+                best_asset = exe
+        if best_rel is None or best_key is None or best_asset is None:
+            return {"ok": True, "current": current, "latest": current, "has_update": False}
+        tag = str(best_rel.get("tag_name") or "").strip()
+        asset_url = str(best_asset.get("browser_download_url") or "")
+        asset_name = str(best_asset.get("name") or "")
+        has_update = bool(best_latest and best_key > _version_key(current) and asset_url)
         return {
             "ok": True,
             "current": current,
-            "latest": latest,
+            "latest": best_latest,
             "tag": tag,
             "has_update": has_update,
             "asset_url": asset_url,
             "asset_name": asset_name,
-            "html_url": str(data.get("html_url") or ""),
-            "notes": str(data.get("body") or "")[:1500],
+            "html_url": str(best_rel.get("html_url") or ""),
+            "notes": str(best_rel.get("body") or "")[:1500],
         }
 
     def install_update(self, asset_url: str, latest: str, asset_name: str = "") -> dict[str, Any]:
