@@ -272,6 +272,13 @@
     </div>
   </section>
 
+  <section class="banner hidden" id="pauseBanner">
+    <div class="banner-body">
+      <div class="banner-title">Пауза</div>
+      <div class="banner-text">Codex не запускаю, не перезапускаю и не переключаю. Нажми «Продолжить» внизу.</div>
+    </div>
+  </section>
+
   <section class="banner hidden" id="busyBanner">
     <div class="banner-spin"></div>
     <div class="banner-body">
@@ -377,6 +384,7 @@
 
   <footer class="foot">
     <div class="foot-hint">Закрытие окна сворачивает его в трей — Codex и менеджер продолжают работать.</div>
+    <button class="btn" id="btnPause">Пауза</button>
     <button class="btn ghost danger" id="btnQuit">Выход</button>
   </footer>
 </div>
@@ -516,6 +524,12 @@
     var isLogin = !!busy && busy.kind === 'login';
     var loginBanner = $('loginBanner');
     var busyBanner = $('busyBanner');
+    var pauseBanner = $('pauseBanner');
+    if (state.settings && state.settings.paused) {
+      pauseBanner.classList.remove('hidden');
+    } else {
+      pauseBanner.classList.add('hidden');
+    }
     if (isLogin) {
       loginBanner.classList.remove('hidden');
       busyBanner.classList.add('hidden');
@@ -560,6 +574,10 @@
     var s = state.settings || {};
     var c = state.connection || {};
     $('swAuto').checked = !!state.auto_switch;
+    var pausedNow = !!(s.paused);
+    var bp = $('btnPause');
+    bp.textContent = pausedNow ? 'Продолжить' : 'Пауза';
+    if (pausedNow) bp.classList.add('primary'); else bp.classList.remove('primary');
     $('swPill').checked = !!s.show_pill;
     $('swStartup').checked = !!s.startup;
     var up = String(s.upstream_proxy || '');
@@ -738,6 +756,10 @@
     });
     $('btnLog').addEventListener('click', function () { act('open_log'); });
     $('btnData').addEventListener('click', function () { act('open_data'); });
+    $('btnPause').addEventListener('click', function () {
+      var cur = !!(state && state.settings && state.settings.paused);
+      call('set_paused', !cur).then(function () { refresh(); }).catch(function () { showToast('Не удалось переключить паузу', 'error'); });
+    });
     $('btnQuit').addEventListener('click', function () {
       call('quit_app').catch(function () {});
     });

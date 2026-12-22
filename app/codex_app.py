@@ -284,6 +284,43 @@ def focus_app_window(pids: set[int] | None = None) -> bool:
     return True
 
 
+def app_window_visible(pids: set[int] | None = None) -> bool:
+    """True when one of the Codex processes owns a visible titled top-level window."""
+    if pids is None:
+        pids = {p["pid"] for p in app_processes()}
+    if not pids:
+        return False
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    user32.IsWindowVisible.restype = wintypes.BOOL
+    user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+    user32.GetWindowTextLengthW.restype = ctypes.c_int
+    user32.EnumWindows.argtypes = [ctypes.c_void_p, wintypes.LPARAM]
+    user32.EnumWindows.restype = wintypes.BOOL
+    found = {"v": False}
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def _enum(hwnd, _lparam):
+        try:
+            if user32.IsWindowVisible(hwnd):
+                pid = wintypes.DWORD()
+                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                if pid.value in pids and user32.GetWindowTextLengthW(hwnd) > 0:
+                    found["v"] = True
+                    return False
+        except Exception:
+            pass
+        return True
+
+    try:
+        user32.EnumWindows(_enum, 0)
+    except Exception:
+        return False
+    return found["v"]
+
+
 def launch_app(app_dir: Path | None = None, port: int = DEBUG_PORT) -> subprocess.Popen:
     app_dir = app_dir or find_app()
     if not app_dir:
@@ -291,17 +328,29 @@ def launch_app(app_dir: Path | None = None, port: int = DEBUG_PORT) -> subproces
     exe = app_dir / "app" / APP_NAME
     flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
     env = os.environ.copy()
-    try:
-        proxy_url = ensure_proxy().url
-    except Exception:
-        proxy_url = ""
-    if proxy_url:
-        # Chromium/Electron traffic goes through the local fragmenting proxy (no VPN needed).
-        env.update(_bypass_proxy_env())
-        args = [str(exe), f"--remote-debugging-port={port}", f"--proxy-server={proxy_url}", "--disable-quic"]
+    from . import netfix
+
+    route = netfix.resolve_route(force=True)
+    base = [str(exe), f"--remote-debugging-port={port}", "--disable-quic"]
+    if route["mode"] == "upstream":
+        # VPN/proxy is up: Chromium talks to the proxy directly; no netfix hop.
+        netfix.apply_env(env)
+        args = base + [f"--proxy-server={route['proxy']}"]
+    elif route["mode"] == "tun":
+        # VPN TUN routes traffic itself: no proxy flags, no netfix.
+        netfix.apply_env(env)
+        args = base + ["--no-proxy-server"]
     else:
-        args = [str(exe), f"--remote-debugging-port={port}"]
-    # Keep the debugging port free of any inherited proxy surprises for localhost.
+        try:
+            proxy_url = ensure_proxy().url
+        except Exception:
+            proxy_url = ""
+        if proxy_url:
+            env.update(_bypass_proxy_env())
+            args = base + [f"--proxy-server={proxy_url}"]
+        else:
+            args = base
+    log(f"launch: route={route['mode']} ({route['label']})")
     return subprocess.Popen(
         args,
         cwd=str(app_dir / "app"),

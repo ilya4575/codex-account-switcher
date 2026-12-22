@@ -119,9 +119,8 @@ def system_proxy() -> dict[str, str] | None:
 
 
 def _request_proxies() -> dict[str, str] | None:
-    # Local fragmenting proxy bypasses SNI DPI and the polluted hosts file without a VPN.
-    local = netfix.request_proxies()
-    return local or system_proxy()
+    # VPN up: direct VPN proxy or no proxy (TUN), never netfix. No VPN: local DPI bypass.
+    return netfix.requests_proxies()
 
 
 def _proxies_arg(proxies: dict[str, str] | None) -> dict[str, str] | None:

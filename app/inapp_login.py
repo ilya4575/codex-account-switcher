@@ -142,7 +142,7 @@ class InAppLogin:
         self.profile.mkdir(parents=True, exist_ok=True)
         self.port = pick_free_port()
         try:
-            proxy = netfix.ensure_proxy().url
+            proxy = netfix.browser_proxy_url(force=True)
         except Exception:
             proxy = ""
         args = [

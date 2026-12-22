@@ -238,14 +238,17 @@ def set_upstream_preference(raw: Optional[str]) -> None:
     if not text:
         with _upstream_lock:
             _upstream_pref = None
+        clear_route_cache()
         return
     if text.lower() in _OFF_VALUES:
         with _upstream_lock:
             _upstream_pref = ""
+        clear_route_cache()
         return
     norm = _normalize_proxy_url(text)
     with _upstream_lock:
         _upstream_pref = norm  # invalid value falls back to auto
+    clear_route_cache()
 
 
 def get_upstream_preference() -> str:
@@ -275,24 +278,161 @@ def upstream_proxy() -> Optional[str]:
     return None
 
 
-def route_info() -> dict[str, str]:
-    """Human-readable description of the current egress route (for GUI / logs / diagnostics)."""
-    up = upstream_proxy()
-    local = _proxy.url if (_proxy is not None and _proxy.is_alive()) else ""
-    if up:
-        _scheme, host, port = _parse_proxy_url(up)
-        return {
-            "mode": "upstream",
-            "upstream": up,
-            "local": local,
-            "label": f"VPN/прокси {host}:{port}",
-        }
-    return {
-        "mode": "direct",
-        "upstream": "",
-        "local": local,
-        "label": "локальный обход DPI (VPN/прокси не найден)",
+_ROUTE_LOCK = threading.Lock()
+_ROUTE_CACHE = {"at": 0.0, "route": None}
+_ROUTE_TTL = 8.0
+_TUN_CACHE = {"at": 0.0, "value": False}
+_TUN_KEYWORDS = (
+    "tun", "wintun", "tap", "wireguard", "vpn", "clash", "mihomo",
+    "sing-box", "singbox", "xray", "v2ray", "outline", "tgws", "proxy",
+)
+_PROXY_ENV_KEYS = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")
+
+
+def clear_route_cache() -> None:
+    with _ROUTE_LOCK:
+        _ROUTE_CACHE["at"] = 0.0
+        _ROUTE_CACHE["route"] = None
+        _TUN_CACHE["at"] = 0.0
+
+
+def _proxy_reachable(url: str, timeout: float = 0.5) -> bool:
+    try:
+        _scheme, host, port, _user, _pwd = _parse_proxy_parts(url)
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except Exception:
+        return False
+
+
+def _tun_adapter_active(force: bool = False) -> bool:
+    """True when the default IPv4 route goes through a TUN/TAP/VPN adapter."""
+    now = time.time()
+    with _ROUTE_LOCK:
+        if not force and now - float(_TUN_CACHE["at"] or 0.0) < 8.0:
+            return bool(_TUN_CACHE["value"])
+    value = False
+    try:
+        script = (
+            "$r = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue "
+            "| Sort-Object @{Expression={$_.RouteMetric + $_.InterfaceMetric}} | Select-Object -First 1; "
+            "if ($r) { $a = Get-NetAdapter -InterfaceIndex $r.InterfaceIndex -ErrorAction SilentlyContinue; "
+            "if ($a) { $a.Name + '|' + $a.InterfaceDescription } }"
+        )
+        out = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script],
+            capture_output=True, text=True, timeout=4,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        ).stdout.strip().lower()
+        value = bool(out) and any(k in out for k in _TUN_KEYWORDS)
+    except Exception:
+        value = False
+    with _ROUTE_LOCK:
+        _TUN_CACHE["at"] = now
+        _TUN_CACHE["value"] = value
+    return value
+
+
+def _route_label(mode: str, proxy: str) -> str:
+    if mode == "upstream":
+        try:
+            _scheme, host, port = _parse_proxy_url(proxy)
+            return f"VPN/прокси {host}:{port} (напрямую, без netfix)"
+        except Exception:
+            return "VPN/прокси (напрямую, без netfix)"
+    if mode == "tun":
+        return "VPN TUN (напрямую, без netfix)"
+    return "Обход DPI (netfix) — VPN/прокси не найден"
+
+
+def resolve_route(force: bool = False) -> dict:
+    """Pick the egress path for Codex and our own HTTP calls.
+
+    upstream - VPN/proxy is up: use the proxy URL directly (native Chromium/requests), no netfix.
+    tun      - VPN TUN mode: no proxy at all, OS routes traffic, no netfix.
+    direct   - no VPN: local netfix DPI-bypass proxy as the last resort.
+    """
+    global _ROUTE_CACHE
+    now = time.time()
+    with _ROUTE_LOCK:
+        cached = _ROUTE_CACHE.get("route")
+        if not force and cached and now - float(_ROUTE_CACHE.get("at") or 0.0) < _ROUTE_TTL:
+            return dict(cached)
+    env_raw = os.environ.get("CODEX_SWITCHER_UPSTREAM_PROXY")
+    with _upstream_lock:
+        pref = _upstream_pref
+    mode = None
+    proxy = ""
+    if env_raw is not None and str(env_raw).strip() != "":
+        val = str(env_raw).strip()
+        if val.lower() in _OFF_VALUES:
+            mode = "direct"
+        else:
+            norm = _normalize_proxy_url(val)
+            if norm:
+                mode, proxy = "upstream", norm
+    if mode is None:
+        if pref == "":
+            mode = "direct"
+        elif pref:
+            mode, proxy = "upstream", pref
+        else:
+            cand = None
+            for url in (_read_system_proxy_url(), _env_proxy_url()):
+                if url and not _is_self_proxy(url):
+                    cand = url
+                    break
+            if cand and _proxy_reachable(cand):
+                mode, proxy = "upstream", cand
+            elif _tun_adapter_active():
+                mode = "tun"
+            else:
+                mode = "direct"
+    route = {
+        "mode": mode,
+        "proxy": proxy,
+        "use_netfix": mode == "direct",
+        "label": _route_label(mode, proxy),
     }
+    with _ROUTE_LOCK:
+        _ROUTE_CACHE = {"at": now, "route": dict(route)}
+    return route
+
+
+def route_info() -> dict:
+    """Human-readable description of the current egress route (for GUI / logs / diagnostics)."""
+    r = resolve_route()
+    local = _proxy.url if (_proxy is not None and _proxy.is_alive()) else ""
+    return {
+        "mode": r["mode"],
+        "upstream": r["proxy"],
+        "local": local,
+        "label": r["label"],
+        "use_netfix": bool(r["use_netfix"]),
+    }
+
+
+def requests_proxies(force: bool = False):
+    """requests/urllib3 proxies: direct VPN proxy, none for TUN, netfix as fallback."""
+    r = resolve_route(force)
+    if r["mode"] == "upstream":
+        return {"http": r["proxy"], "https": r["proxy"]}
+    if r["mode"] == "tun":
+        return None
+    return request_proxies()
+
+
+def browser_proxy_url(force: bool = False) -> str:
+    """--proxy-server value for child Chromium processes: '' means no proxy flag at all."""
+    r = resolve_route(force)
+    if r["mode"] == "upstream":
+        return r["proxy"]
+    if r["mode"] == "tun":
+        return ""
+    try:
+        return ensure_proxy().url
+    except Exception:
+        return ""
 
 
 _log_lock = threading.Lock()
@@ -540,7 +680,10 @@ def _open_target(host: str, port: int, timeout: float = 6.0) -> tuple[socket.soc
     host = host.strip("[]")
     if host.lower() in _LOCAL_NAMES:
         return _direct_connect("127.0.0.1", port, timeout=timeout), "local"
-    up = upstream_proxy()
+    route = resolve_route()
+    if route["mode"] in ("direct", "tun"):
+        return _direct_connect(host, port, timeout=timeout), "direct"
+    up = route["proxy"] or upstream_proxy()
     if up:
         scheme, phost, pport, puser, ppwd = _parse_proxy_parts(up)
         try:
@@ -716,6 +859,18 @@ def proxy_env() -> dict[str, str]:
 
 
 def apply_env(env: dict[str, str]) -> dict[str, str]:
+    r = resolve_route()
+    if r["mode"] == "upstream":
+        url = r["proxy"]
+        for k in _PROXY_ENV_KEYS:
+            env[k] = url
+        env["NO_PROXY"] = "127.0.0.1,localhost,::1"
+        env["no_proxy"] = "127.0.0.1,localhost,::1"
+        return env
+    if r["mode"] == "tun":
+        for k in _PROXY_ENV_KEYS:
+            env.pop(k, None)
+        return env
     env.update(proxy_env())
     return env
 
@@ -726,8 +881,17 @@ def request_proxies() -> Optional[dict[str, str]]:
 
 
 def open_login_browser(url: str) -> bool:
-    """Open the OAuth URL in Edge/Chrome forced through the local fragmenting proxy."""
-    proxy = ensure_proxy()
+    """Open the OAuth URL in Edge/Chrome: native via VPN/TUN, or through netfix when no VPN."""
+    r = resolve_route(force=True)
+    if r["mode"] == "upstream":
+        proxy_arg = r["proxy"]
+        route_label = r["label"]
+    elif r["mode"] == "tun":
+        proxy_arg = ""
+        route_label = r["label"]
+    else:
+        proxy_arg = ensure_proxy().url
+        route_label = route_info()["label"]
     profile = TMP_DIR / "login-browser"
     try:
         ensure_dirs()
@@ -745,9 +909,10 @@ def open_login_browser(url: str) -> bool:
     for cand in candidates:
         if not cand or not Path(cand).exists():
             continue
-        args = [
-            str(cand),
-            f"--proxy-server={proxy.url}",
+        args = [str(cand)]
+        if proxy_arg:
+            args.append(f"--proxy-server={proxy_arg}")
+        args += [
             f"--user-data-dir={profile}",
             "--no-first-run",
             "--no-default-browser-check",
@@ -763,7 +928,7 @@ def open_login_browser(url: str) -> bool:
                 close_fds=True,
                 creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
             )
-            log(f"netfix: opened login page in {Path(cand).name} via {proxy.url} (route: {route_info()['label']})")
+            log(f"netfix: opened login page in {Path(cand).name} via {proxy_arg or 'system/TUN'} (route: {route_label})")
             return True
         except Exception as e:
             log(f"netfix: browser launch failed: {e}")

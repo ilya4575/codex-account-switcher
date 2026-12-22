@@ -108,6 +108,10 @@ class GuiApi:
         return {"ok": True}
 
     # ----- settings
+    def set_paused(self, value: bool) -> dict[str, Any]:
+        self._mgr.set_paused(bool(value))
+        return {"ok": True}
+
     def set_auto(self, value: bool) -> dict[str, Any]:
         self._mgr.set_auto_switch(bool(value))
         return {"ok": True}

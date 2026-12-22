@@ -65,6 +65,7 @@ ID_STARTUP = 107
 ID_EXIT = 108
 ID_SHOW_WINDOW = 109
 ID_PILL = 110
+ID_PAUSE = 111
 
 
 class GUID(ctypes.Structure):
@@ -452,6 +453,12 @@ class Tray:
             _append(hmenu, MF_STRING | MF_DISABLED | MF_GRAYED, 0, status)
             _append(hmenu, MF_SEPARATOR, 0, None)
             _append(hmenu, MF_STRING, ID_SHOW_WINDOW, "Открыть окно")
+            _append(
+                hmenu,
+                MF_STRING | (MF_CHECKED if getattr(mgr, "paused", False) else 0),
+                ID_PAUSE,
+                "Пауза (не трогать Codex)",
+            )
 
             if profiles:
                 sub = user32.CreatePopupMenu()
@@ -528,6 +535,8 @@ class Tray:
             self._dispatch(mgr.set_auto_switch, not mgr.store.auto_switch)
         elif cmd == ID_SHOW_WINDOW:
             self._dispatch(mgr.show_window)
+        elif cmd == ID_PAUSE:
+            self._dispatch(mgr.set_paused, not bool(getattr(mgr, "paused", False)))
         elif cmd == ID_PILL:
             try:
                 cur = bool(mgr.store.get_setting("show_pill", True))

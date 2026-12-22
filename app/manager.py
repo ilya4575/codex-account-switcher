@@ -284,6 +284,7 @@ class Manager:
     def __init__(self) -> None:
         ensure_dirs()
         self.store = ProfileStore()
+        self.paused = bool(self.store.get_setting("paused", False))
         self.apply_route_setting()
         self.ui_js = UI_JS_PATH.read_text(encoding="utf-8")
         self.cdp: CDP | None = None
@@ -480,6 +481,9 @@ class Manager:
 
     # ------------------------------------------------------------------ startup / app lifecycle
     def startup_launch(self) -> None:
+        if getattr(self, "paused", False):
+            log("startup: paused; not launching Codex")
+            return
         if cdp_targets(self.port, timeout=1.0):
             return
         if app_processes():
@@ -505,6 +509,9 @@ class Manager:
         if not procs:
             self.no_cdp_since = None
             return
+        if getattr(self, "paused", False):
+            self.no_cdp_since = None
+            return
         if t < self.grace_until:
             return
         if self.no_cdp_since is None:
@@ -512,6 +519,13 @@ class Manager:
             return
         if t - self.no_cdp_since < 3.0:
             return
+        try:
+            if not app_window_visible({p["pid"] for p in procs}):
+                # Process is shutting down / background only: user closed Codex, leave it alone.
+                self.no_cdp_since = None
+                return
+        except Exception:
+            pass
         # App is running without a reachable debugging port (e.g. started from the Store shortcut).
         if not self.op_lock.acquire(blocking=False):
             return
@@ -954,6 +968,14 @@ class Manager:
                 raise RuntimeError("профиль не найден или токены повреждены")
             atomic_write_text(AUTH_PATH, self._auth_file_for_write(auth))
             self.store.set_active(pid)
+            if getattr(self, "paused", False):
+                email = target.get("email") or pid
+                self._clear_busy()
+                self.switch_finish = None
+                self.pending_switch_notice = None
+                self._push_notice(f"Аккаунт переключён: {email} (Codex не трогаю — пауза)", "good")
+                log(f"switch(paused) wrote auth -> {email}; Codex not launched")
+                return
             stop_app(graceful_wait=1.2)
             self._drop_cdp()
             self.grace_until = time.time() + 25.0
@@ -1151,6 +1173,8 @@ class Manager:
         self.ui_check_next = 0.0
 
     def _maybe_auto_switch(self) -> None:
+        if getattr(self, "paused", False):
+            return
         if self.busy is not None or self.cdp is None:
             return
         if not self.store.auto_switch:
@@ -1219,6 +1243,33 @@ class Manager:
         if self.usage:
             self.usage.force_all_now()
         log("tray: manual usage refresh requested")
+
+    def set_paused(self, value: bool) -> None:
+        value = bool(value)
+        if value == bool(getattr(self, "paused", False)):
+            return
+        self.paused = value
+        try:
+            self.store.update_settings(paused=value)
+        except Exception as e:
+            log(f"pause: could not save setting: {e}")
+        if value:
+            if self.cdp is not None:
+                try:
+                    self.cdp.evaluate("window.__codexSwitcherDestroy && window.__codexSwitcherDestroy()", timeout=3)
+                except Exception:
+                    pass
+            self._drop_cdp()
+            self.no_cdp_since = None
+            self.grace_until = 0.0
+            log("pause ON: Codex is not launched, relaunched, auto-switched or injected")
+            self._push_notice("Пауза: Codex не трогаю — не запускаю и не перезапускаю", "info")
+        else:
+            self.no_cdp_since = None
+            log("pause OFF: management resumed")
+            self._push_notice("Пауза снята: снова слежу за Codex", "info")
+        self.ui_check_next = 0.0
+        self._push_state(force=True)
 
     def set_auto_switch(self, value: bool) -> None:
         self.store.set_auto_switch(bool(value))
@@ -1307,10 +1358,12 @@ class Manager:
             "ever_attached": bool(getattr(self, "ever_attached", False)),
         }
         state["route"] = netfix.route_info()
+        state["paused"] = bool(getattr(self, "paused", False))
         state["settings"] = {
             "show_pill": self._show_pill_enabled(),
             "launch_app_on_start": bool(self.store.get_setting("launch_app_on_start", True)),
             "upstream_proxy": str(self.store.get_setting("upstream_proxy", "") or ""),
+            "paused": bool(getattr(self, "paused", False)),
         }
         state["login"] = {
             "active": bool(busy.get("kind") == "login"),
@@ -1338,6 +1391,9 @@ class Manager:
         if tray is None:
             return
         try:
+            if getattr(self, "paused", False):
+                tray.set_tooltip("Codex: ⏸ пауза (Codex не трогаю)")
+                return
             state = self.last_state or self.build_state()
             active = next((p for p in state.get("profiles") or [] if p.get("active")), None)
             if active:
@@ -1385,7 +1441,7 @@ class Manager:
                 target = pick_page(cdp_targets(self.port, timeout=0.25))
                 if target:
                     self._try_attach(target)
-            else:
+            elif not getattr(self, "paused", False):
                 target = pick_page(cdp_targets(self.port, timeout=0.25))
                 if target:
                     self._try_attach(target)
