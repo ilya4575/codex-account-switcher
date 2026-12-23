@@ -467,12 +467,15 @@ class ChatGptLogin:
             self.auth_url = auth_url
         return auth_url
 
-    def open_browser(self) -> None:
-        if self.auth_url:
-            try:
-                self.opener(self.auth_url)
-            except Exception as e:
-                log(f"login: could not open browser: {e}")
+    def open_browser(self) -> bool:
+        if not self.auth_url:
+            return False
+        try:
+            res = self.opener(self.auth_url)
+        except Exception as e:
+            log(f"login: could not open browser: {e}")
+            return False
+        return res is not False
 
     def wait(self, timeout: float = 300.0, cancel_event: threading.Event | None = None) -> dict[str, Any] | None:
         """Returns the captured auth.json on success, None when cancelled, raises on failure/timeout."""

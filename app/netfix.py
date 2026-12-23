@@ -858,6 +858,26 @@ def proxy_env() -> dict[str, str]:
     }
 
 
+_LOOPBACK_NO_PROXY = ("127.0.0.1", "localhost", "::1")
+
+
+def ensure_local_no_proxy(env: dict[str, str] | None = None) -> None:
+    """Make sure loopback hosts bypass any system/user proxy in this process.
+
+    requests/urllib merge the Windows registry proxy even when the user env has no
+    NO_PROXY, turning CDP probes to 127.0.0.1:<port> into proxied requests.
+    """
+    target = os.environ if env is None else env
+    for key in ("NO_PROXY", "no_proxy"):
+        parts = [p.strip() for p in str(target.get(key) or "").split(",") if p.strip()]
+        seen = {p.lower() for p in parts}
+        for host in _LOOPBACK_NO_PROXY:
+            if host.lower() not in seen:
+                parts.append(host)
+                seen.add(host.lower())
+        target[key] = ",".join(parts)
+
+
 def apply_env(env: dict[str, str]) -> dict[str, str]:
     r = resolve_route()
     if r["mode"] == "upstream":
@@ -883,12 +903,14 @@ def request_proxies() -> Optional[dict[str, str]]:
 def open_login_browser(url: str) -> bool:
     """Open the OAuth URL in Edge/Chrome: native via VPN/TUN, or through netfix when no VPN."""
     r = resolve_route(force=True)
+    tun_mode = False
     if r["mode"] == "upstream":
         proxy_arg = r["proxy"]
         route_label = r["label"]
     elif r["mode"] == "tun":
         proxy_arg = ""
         route_label = r["label"]
+        tun_mode = True
     else:
         proxy_arg = ensure_proxy().url
         route_label = route_info()["label"]
@@ -910,8 +932,12 @@ def open_login_browser(url: str) -> bool:
         if not cand or not Path(cand).exists():
             continue
         args = [str(cand)]
-        if proxy_arg:
+        if tun_mode:
+            args.append("--no-proxy-server")
+        elif proxy_arg:
             args.append(f"--proxy-server={proxy_arg}")
+            # OAuth returns to http://127.0.0.1:1455 — never send loopback through the proxy.
+            args.append("--proxy-bypass-list=127.0.0.1;localhost;[::1]")
         args += [
             f"--user-data-dir={profile}",
             "--no-first-run",

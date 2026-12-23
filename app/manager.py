@@ -81,6 +81,7 @@ from .upstream import (
 
 UI_JS_PATH = APP_DIR / "switcher_ui.js"
 SHOW_WINDOW_FLAG = DATA_DIR / "show_window.flag"
+RUNTIME_FILE = DATA_DIR / "runtime.json"
 MAX_RELAUNCH_ATTEMPTS = 2
 
 
@@ -303,6 +304,7 @@ class UsageMonitor(threading.Thread):
 class Manager:
     def __init__(self) -> None:
         ensure_dirs()
+        netfix.ensure_local_no_proxy()
         self.store = ProfileStore()
         self.paused = bool(self.store.get_setting("paused", False))
         self.apply_route_setting()
@@ -352,8 +354,41 @@ class Manager:
         self.next_tray = 0.0
         self._last_reconcile_warn = ""
         self.port = self._resolve_port()
+        self._publish_runtime()
 
     # ------------------------------------------------------------------ debug port
+    def _publish_runtime(self) -> None:
+        """Share live port/route with the shortcut launcher (CodexPatcher --launch)."""
+        try:
+            info = netfix.route_info()
+            mode = str(info.get("mode") or "")
+            if mode == "upstream":
+                proxy = str(info.get("upstream") or "")
+            elif mode == "direct":
+                # Start the local DPI-bypass proxy before publishing its URL, so the
+                # launcher hands Codex the exact same endpoint the manager uses.
+                try:
+                    proxy = netfix.ensure_proxy().url
+                except Exception as e:
+                    log(f"runtime: netfix proxy start failed: {e}")
+                    proxy = ""
+            else:
+                proxy = ""
+            data = {
+                "pid": os.getpid(),
+                "port": int(self.port),
+                "route_mode": mode,
+                "proxy": proxy,
+                "upstream": str(info.get("upstream") or ""),
+                "label": str(info.get("label") or ""),
+                "use_netfix": bool(info.get("use_netfix")),
+                "paused": bool(getattr(self, "paused", False)),
+                "updated_at": time.time(),
+            }
+            atomic_write_text(RUNTIME_FILE, json.dumps(data, ensure_ascii=False))
+        except Exception as e:
+            log(f"runtime: could not publish state: {e}")
+
     def _show_pill_enabled(self) -> bool:
         try:
             return bool(self.store.get_setting("show_pill", True))
@@ -416,6 +451,7 @@ class Manager:
             self.store.update_settings(cdp_port_mode="auto", debug_port=new_port)
         self.port = new_port
         self._reset_relaunch_guard()
+        self._publish_runtime()
         log(f"cdp: port -> {new_port} (mode={'manual' if requested else 'auto'}, was {old_port})")
         if new_port != old_port:
             was_running = self.cdp is not None or bool(app_processes())
@@ -500,6 +536,7 @@ class Manager:
         except Exception as e:
             log(f"route: could not save setting: {e}")
         info = netfix.route_info()
+        self._publish_runtime()
         log(f"route -> {info['label']} (setting: {text or 'auto'})")
         usage = getattr(self, "usage", None)
         if usage is not None:
@@ -521,6 +558,9 @@ class Manager:
         self.last_launch_error = ""
 
     def startup_launch(self) -> None:
+        if os.environ.get("CODEX_SWITCHER_LAUNCHER_OWNS_START") == "1":
+            log("startup: launcher owns Codex start; skipping auto-launch")
+            return
         if getattr(self, "paused", False):
             log("startup: paused; not launching Codex")
             return
@@ -567,6 +607,7 @@ class Manager:
                     self.store.update_settings(debug_port=new_port)
                 except Exception as e:
                     log(f"relaunch: could not save new port: {e}")
+                self._publish_runtime()
         appdir = find_app()
         if not appdir:
             raise RuntimeError("Codex не найден среди установленных приложений")
@@ -1152,11 +1193,11 @@ class Manager:
             self.login = login
             self.ui_check_next = 0.0
             log("login: starting OAuth flow (" + ("windowless headless" if in_app else "browser") + ")")
-            threading.Thread(target=self._do_login, args=(login, cancel, creds), daemon=True, name="login-worker").start()
             self._push_notice(
                 "Вход в аккаунт запущен в фоне — окно не открывается" if in_app else "Открываю браузер для входа",
                 "info",
             )
+            threading.Thread(target=self._do_login, args=(login, cancel, creds), daemon=True, name="login-worker").start()
         except Exception as e:
             self.login = None
             self.login_cancel_event = None
@@ -1199,24 +1240,21 @@ class Manager:
         if kind in hints:
             self.login_hint = hints[kind]
         manual_kinds = {
-            "captcha": ("Нужна проверка «я не робот» — войдите в браузере", "warn"),
-            "google_blocked": ("Google не пустил фоновый вход — войдите в браузере", "warn"),
-            "phone_manual": ("Нужен номер телефона — войдите в браузере", "warn"),
-            "code_manual": ("Нужен SMS-код — войдите в браузере", "warn"),
+            "captcha": ("Нужна проверка «я не робот»", "warn"),
+            "google_blocked": ("Google не пустил фоновый вход", "warn"),
+            "phone_manual": ("Нужен номер телефона", "warn"),
+            "code_manual": ("Нужен SMS-код", "warn"),
         }
         if kind == "error":
             self.login_error = str(payload)[:300]
-            self.login_manual = True
-            self.login_hint = "Фоновый вход не удался — войдите в браузере"
             self.login_inapp = False
             self._stop_inapp()
-            self._push_notice("Вход в фоне не удался: " + str(payload)[:140] + " — нажмите «Открыть в браузере»", "error")
+            self._open_browser_fallback("Вход в фоне не удался: " + str(payload)[:140], "error")
         elif kind in manual_kinds:
             text, level = manual_kinds[kind]
-            self.login_manual = True
             self.login_inapp = False
             self._stop_inapp()
-            self._push_notice(text + " (кнопка «Открыть в браузере»)", level)
+            self._open_browser_fallback(text, level)
         elif kind == "phone_ready":
             self._push_notice(f"Телефон получен: {payload} — ввожу номер", "info")
         elif kind == "code_ready":
@@ -1224,22 +1262,65 @@ class Manager:
         elif kind == "sms_error":
             self._push_notice("SMS-провайдер: " + str(payload)[:120], "error")
 
+    def _open_browser_fallback(self, why: str, level: str = "warn") -> bool:
+        """Open the same OAuth URL in the real browser after a headless login step failed."""
+        self.login_inapp = False
+        self.login_manual = False
+        self._stop_inapp()
+        login = self.login
+        url = getattr(login, "auth_url", None) if login is not None else None
+        opened = False
+        if login is not None and url:
+            try:
+                opened = bool(login.open_browser())
+            except Exception as e:
+                log(f"login: browser fallback failed: {e}")
+                opened = False
+        if opened:
+            self.login_hint = "Фоновый вход не удался — вход открыт в браузере"
+            self._push_notice(why + " — открыл вход в браузере", level)
+        else:
+            self.login_manual = True
+            self.login_hint = "Фоновый вход не удался — нажмите «Открыть в браузере»"
+            self._push_notice(why + " — нажмите «Открыть в браузере»", level)
+        self.ui_check_next = 0.0
+        return opened
+
     def _do_login(self, login: ChatGptLogin, cancel: threading.Event, creds: dict[str, Any] | None = None) -> None:
         try:
             url = login.start()
             self.ui_check_next = 0.0
             if creds and creds.get("mode") in ("password", "google"):
                 try:
-                    sms = make_provider(creds)
-                except SmsError as e:
-                    sms = None
-                    log(f"login: sms provider unavailable: {e}")
-                self.inapp = InAppLogin(creds, sms=sms, on_event=self._on_inapp_event)
-                self.inapp.start(url)
-                log("login: windowless headless login started")
+                    try:
+                        sms = make_provider(creds)
+                    except SmsError as e:
+                        sms = None
+                        log(f"login: sms provider unavailable: {e}")
+                    self.inapp = InAppLogin(creds, sms=sms, on_event=self._on_inapp_event)
+                    self.inapp.start(url)
+                    log("login: windowless headless login started")
+                except Exception as e:
+                    # Any headless startup failure must land in the working browser flow, not a dead end.
+                    log(f"login: headless start failed: {e}; opening browser fallback")
+                    self.login_inapp = False
+                    self.login_manual = False
+                    self.login_error = None
+                    self._stop_inapp()
+                    self._open_browser_fallback("Фоновый вход не запустился", "warn")
             else:
                 log("login: OAuth URL ready; opening browser")
-                login.open_browser()
+                try:
+                    opened = bool(login.open_browser())
+                except Exception as e:
+                    log(f"login: browser open failed: {e}")
+                    opened = False
+                if opened:
+                    self.login_hint = "Завершите вход в открытой вкладке браузера"
+                else:
+                    self.login_manual = True
+                    self.login_hint = "Браузер не открылся — нажмите «Открыть в браузере»"
+                    self._push_notice("Не удалось открыть браузер — нажмите «Открыть в браузере»", "warn")
             auth = login.wait(timeout=300.0, cancel_event=cancel)
             if auth is None:
                 self._push_notice("Вход отменён", "info")
@@ -1403,6 +1484,7 @@ class Manager:
             log("pause OFF: management resumed")
             self._push_notice("Пауза снята: снова слежу за Codex", "info")
         self.ui_check_next = 0.0
+        self._publish_runtime()
         self._push_state(force=True)
 
     def set_auto_switch(self, value: bool) -> None:
@@ -1454,12 +1536,17 @@ class Manager:
         self.login_inapp = False
         self.login_manual = False
         self.login_error = None
-        self.login_hint = "Завершите вход в открытой вкладке браузера"
         try:
-            self.login.open_browser()
+            opened = bool(self.login.open_browser())
         except Exception as e:
             log(f"login: open browser failed: {e}")
+            opened = False
+        if not opened:
+            self.login_manual = True
+            self.login_hint = "Браузер не открылся — нажмите «Открыть в браузере»"
+            self._push_notice("Не удалось открыть браузер — нажмите «Открыть в браузере»", "warn")
             return False
+        self.login_hint = "Завершите вход в открытой вкладке браузера"
         self.ui_check_next = 0.0
         self._push_notice("Открываю вход в браузере", "info")
         return True
@@ -1785,6 +1872,7 @@ class Manager:
             log(f"tray: unavailable ({e})")
         self.usage = UsageMonitor(self)
         self.usage.start()
+        self._publish_runtime()
         self.startup_launch()
         log("manager loop ready")
         try:
@@ -1821,6 +1909,13 @@ class Manager:
         if self.usage:
             self.usage.stop()
         self._drop_cdp()
+        try:
+            if RUNTIME_FILE.exists():
+                data = json.loads(RUNTIME_FILE.read_text(encoding="utf-8"))
+                if int(data.get("pid") or 0) == os.getpid():
+                    RUNTIME_FILE.unlink()
+        except Exception:
+            pass
 
 
 # ============================================================================ entry point

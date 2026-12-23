@@ -331,6 +331,12 @@ def bare_manager(store: StubStore):
     m.ever_attached = False
     m.login = None
     m.login_cancel_event = None
+    m.inapp = None
+    m.login_credentials = None
+    m.login_inapp = False
+    m.login_manual = False
+    m.login_error = None
+    m.login_hint = ""
     m.tray = None
     m.gui = None
     m.last_state = None
@@ -590,9 +596,11 @@ def test_windowless_login() -> None:
     class DummyLogin:
         auth_url = "https://auth.openai.com/x"
         opened = 0
+        result = True
 
         def open_browser(self):
             self.opened += 1
+            return self.result
 
     class DummyTray:
         def __init__(self):
@@ -613,9 +621,15 @@ def test_windowless_login() -> None:
         gs["login"]["active"] and gs["login"]["inapp"] and not gs["login"]["manual"],
         str(gs["login"]),
     )
+
+    # Manual-required event: close the headless browser and auto-open the real browser.
     m._on_inapp_event("captcha", None)
     check("captcha closes headless browser", inapp.closed == 1 and m.inapp is None and not m.login_inapp)
-    check("captcha switches to manual browser fallback", m.login_manual is True and "браузере" in m.login_hint)
+    check(
+        "captcha auto-opens real browser",
+        login.opened == 1 and m.login_manual is False and "открыт в браузере" in m.login_hint,
+        f"opened={login.opened} manual={m.login_manual} hint={m.login_hint}",
+    )
     check(
         "manual step pushes notice with browser hint",
         bool(m.notice) and "браузере" in m.notice["text"] and m.notice["level"] == "warn",
@@ -626,30 +640,59 @@ def test_windowless_login() -> None:
     notice_before = dict(m.notice)
     m._on_inapp_event("phone_ready", "+10000000000")
     check(
-        "stale events ignored after manual fallback",
-        len(tray.notes) == notes_before and m.notice == notice_before and m.login_manual is True,
+        "stale events ignored after fallback",
+        len(tray.notes) == notes_before and m.notice == notice_before and m.login_manual is False,
+    )
+    gs = m.gui_state()
+    check(
+        "fallback state visible to gui",
+        not gs["login"]["manual"] and not gs["login"]["inapp"] and bool(gs["login"]["url"]) and "браузере" in gs["login"]["hint"],
+        str(gs["login"]),
+    )
+
+    # Browser cannot open: keep login alive and show the manual button.
+    login.result = False
+    fail_inapp = DummyInapp()
+    m.inapp = fail_inapp
+    m.login_inapp = True
+    opened_before = login.opened
+    m._on_inapp_event("google_blocked", None)
+    check("failed browser fallback closes headless", fail_inapp.closed == 1 and m.inapp is None and not m.login_inapp)
+    check(
+        "failed browser fallback switches to manual",
+        login.opened == opened_before + 1 and m.login_manual is True and "Открыть в браузере" in m.login_hint,
+        f"{login.opened} {m.login_manual} {m.login_hint}",
+    )
+    check(
+        "failed browser fallback warns",
+        bool(m.notice) and m.notice["level"] == "warn" and "Открыть в браузере" in m.notice["text"],
+        str(m.notice),
     )
     gs = m.gui_state()
     check("manual state visible to gui", gs["login"]["manual"] and not gs["login"]["inapp"] and bool(gs["login"]["url"]))
+    login.result = True
+    opened_before = login.opened
     ok = m.use_browser_login()
-    check("browser fallback opens browser", ok is True and login.opened == 1 and m.login_manual is False)
+    check("manual button opens browser", ok is True and login.opened == opened_before + 1 and m.login_manual is False)
 
-    # error event -> same manual browser fallback, with the error surfaced
+    # Error event: surface the error and auto-open the real browser.
     err_inapp = DummyInapp()
     m.inapp = err_inapp
     m.login_inapp = True
     m.login_manual = False
     m.login_error = None
     m.busy = {"kind": "login", "text": "Вход в аккаунт в фоне…"}
+    opened_before = login.opened
     m._on_inapp_event("error", "фоновый браузер не запустился")
     check(
-        "headless error falls back to browser",
+        "headless error auto-opens browser",
         err_inapp.closed == 1
         and m.inapp is None
         and not m.login_inapp
-        and m.login_manual
+        and not m.login_manual
+        and login.opened == opened_before + 1
         and "не запустился" in (m.login_error or "")
-        and "браузере" in m.login_hint,
+        and "открыт в браузере" in m.login_hint,
         f"{m.login_manual} {m.login_error} {m.login_hint}",
     )
     check(
@@ -658,7 +701,24 @@ def test_windowless_login() -> None:
         str(tray.notes[-1:]),
     )
     gs = m.gui_state()
-    check("error state visible to gui", gs["login"]["manual"] and bool(gs["login"]["error"]))
+    check("error state visible to gui", not gs["login"]["manual"] and bool(gs["login"]["error"]) and not gs["login"]["inapp"])
+
+    # Error event when no browser can be opened: manual fallback keeps the error text.
+    login.result = False
+    err2 = DummyInapp()
+    m.inapp = err2
+    m.login_inapp = True
+    m.login_manual = False
+    m.login_error = None
+    m._on_inapp_event("error", "сбой входа")
+    check(
+        "headless error without browser becomes manual",
+        err2.closed == 1
+        and m.login_manual is True
+        and "сбой входа" in (m.login_error or "")
+        and "Открыть в браузере" in m.login_hint,
+        f"{m.login_manual} {m.login_error} {m.login_hint}",
+    )
 
     m.inapp = DummyInapp()
     m.login_inapp = True
@@ -668,6 +728,178 @@ def test_windowless_login() -> None:
         "cancel closes windowless login",
         m.cancel_login() is True and ev.is_set() and m.inapp is None and not m.login_inapp,
     )
+
+
+def test_default_login_flow() -> None:
+    class FakeBrowserLogin:
+        instances: list = []
+
+        def __init__(self):
+            self.auth_url = None
+            self.opened = 0
+            self.closed = False
+            self.waiting = threading.Event()
+            self.release = threading.Event()
+            FakeBrowserLogin.instances.append(self)
+
+        def start(self):
+            self.auth_url = "https://auth.openai.com/oauth"
+            return self.auth_url
+
+        def open_browser(self):
+            self.opened += 1
+            return True
+
+        def wait(self, timeout=0, cancel_event=None):
+            self.waiting.set()
+            self.release.wait(3.0)
+            return None
+
+        def close(self):
+            self.closed = True
+
+    class FakeBrokenBrowserLogin(FakeBrowserLogin):
+        instances: list = []
+
+        def open_browser(self):
+            self.opened += 1
+            return False
+
+    class FakeInAppBoom:
+        def __init__(self, *a, **k):
+            raise RuntimeError("headless start failed")
+
+    def wait_done(mgr, timeout=3.0):
+        deadline = time.time() + timeout
+        while time.time() < deadline and (mgr.busy is not None or mgr.login is not None):
+            time.sleep(0.02)
+
+    orig_cls = manager_mod.ChatGptLogin
+    orig_inapp = manager_mod.InAppLogin
+    try:
+        # Default button flow: no credentials -> OAuth URL opened in the real browser.
+        manager_mod.ChatGptLogin = FakeBrowserLogin
+        m = bare_manager(StubStore([], None))
+        m.login_inapp = False
+        m.login_manual = True
+        m.login_error = "old error"
+        m.login_hint = "old hint"
+        m.login_credentials = None
+        m.start_login()
+        check("default login creates oauth login", len(FakeBrowserLogin.instances) == 1)
+        inst = FakeBrowserLogin.instances[0]
+        check("default login reaches browser wait", inst.waiting.wait(2.0), "login worker did not reach wait")
+        check("default login opens real browser", inst.opened == 1 and inst.auth_url.startswith("https://auth.openai.com"))
+        check(
+            "default login has no headless form state",
+            not m.login_inapp and m.inapp is None and not m.login_manual and m.busy and m.busy.get("kind") == "login",
+            str(m.busy),
+        )
+        check("default login hint is browser-based", "браузер" in (m.login_hint or ""), m.login_hint)
+        inst.release.set()
+        wait_done(m)
+        check("default login finishes cleanly", m.busy is None and m.login is None and inst.closed and not m.op_lock.locked())
+
+        # Browser launch failure -> manual button fallback with warning.
+        manager_mod.ChatGptLogin = FakeBrokenBrowserLogin
+        m2 = bare_manager(StubStore([], None))
+        m2.login_inapp = False
+        m2.login_manual = False
+        m2.login_error = None
+        m2.login_hint = ""
+        m2.start_login()
+        inst2 = FakeBrowserLogin.instances[-1]
+        check("broken browser reaches wait", inst2.waiting.wait(2.0), "worker did not reach wait")
+        check(
+            "broken browser shows manual button",
+            inst2.opened == 1 and m2.login_manual is True and "Открыть в браузере" in (m2.login_hint or ""),
+            f"{m2.login_manual} {m2.login_hint}",
+        )
+        check("broken browser warns", bool(m2.notice) and m2.notice["level"] == "warn", str(m2.notice))
+        inst2.release.set()
+        wait_done(m2)
+        check("broken browser login finishes cleanly", m2.busy is None and m2.login is None and not m2.op_lock.locked())
+
+        # Legacy headless crash must fall back to the real browser, not a dead end.
+        manager_mod.ChatGptLogin = FakeBrowserLogin
+        manager_mod.InAppLogin = FakeInAppBoom
+        m3 = bare_manager(StubStore([], None))
+        m3.login_inapp = False
+        m3.login_manual = False
+        m3.login_error = None
+        m3.login_hint = ""
+        m3.start_login({"mode": "password", "email": "a@b.c", "password": "x"})
+        inst3 = FakeBrowserLogin.instances[-1]
+        check("headless crash reaches wait", inst3.waiting.wait(2.0), "worker did not reach wait")
+        check(
+            "headless crash opens real browser fallback",
+            inst3.opened == 1 and not m3.login_inapp and not m3.login_manual and "открыт в браузере" in (m3.login_hint or ""),
+            f"{inst3.opened} {m3.login_inapp} {m3.login_manual} {m3.login_hint}",
+        )
+        inst3.release.set()
+        wait_done(m3)
+        check("headless crash login finishes cleanly", m3.busy is None and m3.login is None and not m3.op_lock.locked())
+    finally:
+        manager_mod.ChatGptLogin = orig_cls
+        manager_mod.InAppLogin = orig_inapp
+
+
+def test_local_network_bypass() -> None:
+    import http.server
+
+    from app import codex_app, netfix, patcher
+
+    env = {"NO_PROXY": "corp.local", "no_proxy": "localhost"}
+    netfix.ensure_local_no_proxy(env)
+    for key in ("NO_PROXY", "no_proxy"):
+        parts = [x.lower() for x in env[key].split(",")]
+        check(f"{key} gains loopback bypass", all(x in parts for x in ("127.0.0.1", "localhost", "::1")), env[key])
+    check(
+        "no_proxy keeps existing entries",
+        "corp.local" in env["NO_PROXY"].lower() and env["NO_PROXY"].count("localhost") == 1,
+        env["NO_PROXY"],
+    )
+    netfix.ensure_local_no_proxy(env)
+    check("no_proxy injection idempotent", env["NO_PROXY"].count("127.0.0.1") == 1, env["NO_PROXY"])
+
+    payload = json.dumps(
+        [{"type": "page", "url": "app://codex", "webSocketDebuggerUrl": "ws://127.0.0.1/devtools/page/1"}]
+    ).encode()
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    keys = ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy")
+    old_env = {k: os.environ.get(k) for k in keys}
+    try:
+        for k in keys:
+            os.environ.pop(k, None)
+        os.environ["HTTP_PROXY"] = "http://127.0.0.1:1"
+        os.environ["http_proxy"] = "http://127.0.0.1:1"
+        targets = codex_app.cdp_targets(port, timeout=1.0)
+        check("cdp_targets bypasses proxy env", isinstance(targets, list) and bool(targets) and targets[0].get("type") == "page", str(targets))
+        check("patcher cdp_alive bypasses proxy env", patcher.cdp_alive(port, timeout=1.0) is True)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        th.join(1.0)
+        for k in keys:
+            os.environ.pop(k, None)
+        for k, v in old_env.items():
+            if v is not None:
+                os.environ[k] = v
 
 
 def test_network_errors() -> None:
@@ -915,6 +1147,11 @@ def test_gui_state() -> None:
         "gui html keeps browser fallback button",
         all(x in html for x in ("btnOpenLogin", "Открыть в браузере", "loginBanner", "loginTitle")),
     )
+    check(
+        "gui html add account uses browser oauth",
+        "act('add_account')" in html and all(x not in html for x in ("inappCard", "add_account_inapp", "inappEmail", "inappPass")),
+    )
+    check("gui html no stale background-login wording", "Фоновый вход не удался" not in html)
     mod_src = (common.APP_DIR / "gui.py").read_text(encoding="utf-8")
     check("gui api has no frame/input bridge", "def login_frame" not in mod_src and "def login_input" not in mod_src)
     inapp_src = (common.APP_DIR / "inapp_login.py").read_text(encoding="utf-8")
@@ -1166,7 +1403,13 @@ def test_patcher() -> None:
     saved_patch_shortcuts = patcher.patch_shortcuts
     saved_run_entries = patcher.patch_run_entries
     saved_autostart = patcher.ensure_switcher_autostart
+    saved_find_switcher = patcher.find_switcher_exe
     saved_save_roots = patcher._save_saved_roots
+    saved_rt = patcher._read_switcher_runtime
+    saved_app_procs = patcher._app_processes
+    saved_cdp_alive = patcher.cdp_alive
+    saved_ensure_sw = patcher.ensure_switcher_running
+    saved_port_free = patcher.port_is_free
     try:
         home = tmp / "home"
         switcher = tmp / "switcher"
@@ -1202,6 +1445,11 @@ def test_patcher() -> None:
         (app_root / "resources" / "app.asar").write_bytes(b"asar")
 
         patcher.find_codex_apps = lambda include_shortcuts=False: [app_root]
+        patcher._read_switcher_runtime = lambda: {}
+        patcher._app_processes = lambda: []
+        patcher.cdp_alive = lambda *a, **k: False
+        patcher.ensure_switcher_running = lambda dry_run=False: True
+        patcher.port_is_free = lambda port: True
         dry = patcher.launch_codex(dry_run=True)
         check(
             "patcher launcher dry-run uses exe port proxy",
@@ -1222,6 +1470,13 @@ def test_patcher() -> None:
             "patcher matches updater inside root",
             patcher._matches_codex_command(f'"{updater}" --processStart Codex.exe', set(), [str(app_root).lower()]),
         )
+        squirrel_root = tmp / "Squirrel" / "Codex"
+        sq_app = squirrel_root / "app-1.2.3"
+        (sq_app / "resources").mkdir(parents=True)
+        sq_updater = squirrel_root / "Update.exe"
+        sq_updater.write_bytes(b"MZ")
+        (sq_app / "Codex.exe").write_bytes(b"MZ")
+        (sq_app / "resources" / "app.asar").write_bytes(b"asar")
 
         patcher.running_app_roots = lambda: []
         patcher._load_saved_roots = lambda: []
@@ -1278,6 +1533,7 @@ Make-Lnk {ps_quote(str(desktop / "Codex.lnk"))} {ps_quote(str(exe))} ''
 Make-Lnk {ps_quote(str(start / "ChatGPT.lnk"))} {ps_quote(str(exe))} ''
 Make-Lnk {ps_quote(str(start / "Notepad.lnk"))} {ps_quote(str(notepad))} ''
 Make-Lnk {ps_quote(str(desktop / "Notepad.lnk"))} {ps_quote(str(notepad))} ''
+Make-Lnk {ps_quote(str(start / "CodexUpdate.lnk"))} {ps_quote(str(sq_updater))} '--processStart Codex.exe'
 """
         run_ps(make_lnks)
 
@@ -1292,9 +1548,15 @@ Make-Lnk {ps_quote(str(desktop / "Notepad.lnk"))} {ps_quote(str(notepad))} ''
 
         res = patcher.patch_shortcuts([str(exe)], str(launcher), search_dirs=[desktop, start], desktop=desktop)
         changed_lower = {Path(p).name.lower() for p in res["changed"]}
-        check("patcher rewrites codex shortcuts", changed_lower == {"codex.lnk", "chatgpt.lnk"}, str(res))
+        check("patcher rewrites codex shortcuts", changed_lower == {"codex.lnk", "chatgpt.lnk", "codexupdate.lnk"}, str(res))
         check("patcher shortcut patch has no errors", not res["errors"], str(res["errors"]))
         check("patcher does not report created when desktop patched", not res["created"], str(res["created"]))
+        tgt_u, args_u, _, _ = read_lnk(start / "CodexUpdate.lnk")
+        check(
+            "squirrel update shortcut points to launcher",
+            Path(tgt_u).resolve() == launcher.resolve() and args_u == "--launch",
+            f"{tgt_u}|{args_u}",
+        )
         tgt, args, icon, work = read_lnk(desktop / "Codex.lnk")
         check(
             "patched shortcut points to launcher --launch",
@@ -1325,14 +1587,69 @@ Make-Lnk {ps_quote(str(desktop / "Notepad.lnk"))} {ps_quote(str(notepad))} ''
         patcher.find_codex_apps = lambda include_shortcuts=False: [app_root]
         patcher.patch_shortcuts = lambda exes, lnch, **kw: {"changed": [], "created": [], "errors": [], "targets": []}
         patcher.patch_run_entries = lambda apps, lnch, dry_run=False: []
-        patcher.ensure_switcher_autostart = lambda dry_run=False: ""
+        switcher_exe = tmp / "CodexAccountSwitcher.exe"
+        switcher_exe.write_bytes(b"MZ")
+        patcher.find_switcher_exe = lambda: switcher_exe
+        patcher.ensure_switcher_autostart = lambda dry_run=False: f'"{switcher_exe}"'
         patcher._save_saved_roots = lambda apps, dry_run=False: None
         result = patcher.run_patcher()
         check(
             "patcher run orchestrates and reports ok",
-            result.get("ok") is True and result.get("launcher") == str(launcher) and result.get("apps") == [str(app_root)],
+            result.get("ok") is True
+            and result.get("launcher") == str(launcher)
+            and result.get("apps") == [str(app_root)]
+            and result.get("switcher") == str(switcher_exe)
+            and bool(result.get("switcher_autostart")),
             str(result),
         )
+
+        import contextlib
+        import io
+
+        base_res = {
+            "ok": True,
+            "apps": [str(app_root)],
+            "exes": [str(exe)],
+            "launcher": str(launcher),
+            "shortcuts_changed": [],
+            "shortcuts_created": [],
+            "run_changed": [],
+            "shortcut_errors": [],
+            "switcher": "",
+            "switcher_autostart": "",
+        }
+
+        def run_main(args, fake_result):
+            saved_rp = patcher.run_patcher
+            saved_log = patcher.log
+            patcher.run_patcher = lambda dry_run=False: fake_result
+            patcher.log = lambda *a, **k: None
+            buf = io.StringIO()
+            try:
+                with contextlib.redirect_stdout(buf):
+                    rc = patcher.main(args)
+            finally:
+                patcher.run_patcher = saved_rp
+                patcher.log = saved_log
+            return rc, buf.getvalue()
+
+        rc, out = run_main(["--no-ui"], dict(base_res))
+        check(
+            "patcher main refuses ready when switcher missing",
+            rc == 1 and "не готово" in out and "CodexAccountSwitcher.exe не найден" in out,
+            f"{rc} {out!r}",
+        )
+        rc, out = run_main(["--no-ui"], dict(base_res, switcher=str(switcher_exe)))
+        check(
+            "patcher main refuses ready when autostart missing",
+            rc == 1 and "не готово" in out and "автозагрузк" in out,
+            f"{rc} {out!r}",
+        )
+        rc, out = run_main(
+            ["--no-ui"],
+            dict(base_res, switcher=str(switcher_exe), switcher_autostart=f'"{switcher_exe}"'),
+        )
+        check("patcher main reports ready only when wired", rc == 0 and out.strip() == "готово", f"{rc} {out!r}")
     finally:
         patcher.find_codex_apps = saved_find
         patcher.discover_shortcut_targets = saved_shortcut_targets
@@ -1342,7 +1659,256 @@ Make-Lnk {ps_quote(str(desktop / "Notepad.lnk"))} {ps_quote(str(notepad))} ''
         patcher.patch_shortcuts = saved_patch_shortcuts
         patcher.patch_run_entries = saved_run_entries
         patcher.ensure_switcher_autostart = saved_autostart
+        patcher.find_switcher_exe = saved_find_switcher
         patcher._save_saved_roots = saved_save_roots
+        patcher._read_switcher_runtime = saved_rt
+        patcher._app_processes = saved_app_procs
+        patcher.cdp_alive = saved_cdp_alive
+        patcher.ensure_switcher_running = saved_ensure_sw
+        patcher.port_is_free = saved_port_free
+        for k, v in old_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_patcher_launcher() -> None:
+    import contextlib
+    import io
+    import shutil
+    import types
+
+    from app import patcher
+
+    tmp = Path(tempfile.mkdtemp(prefix="dd-launchp-"))
+    env_names = ("CODEX_PATCHER_HOME", "CODEX_SWITCHER_HOME")
+    old_env = {k: os.environ.get(k) for k in env_names}
+    proxy_keys = ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy")
+    old_proxy_env = {k: os.environ.get(k) for k in proxy_keys}
+    saved = {
+        "find_codex_apps": patcher.find_codex_apps,
+        "_read_switcher_runtime": patcher._read_switcher_runtime,
+        "_app_processes": patcher._app_processes,
+        "cdp_alive": patcher.cdp_alive,
+        "port_is_free": patcher.port_is_free,
+        "stop_codex_processes": patcher.stop_codex_processes,
+        "_focus_codex_window": patcher._focus_codex_window,
+        "ensure_switcher_running": patcher.ensure_switcher_running,
+        "find_switcher_exe": patcher.find_switcher_exe,
+        "ensure_switcher_autostart": patcher.ensure_switcher_autostart,
+        "Popen": patcher.subprocess.Popen,
+        "read_debug_port": patcher.read_debug_port,
+        "read_upstream_proxy": patcher.read_upstream_proxy,
+        "write_debug_port": patcher.write_debug_port,
+        "launch_codex": patcher.launch_codex,
+        "winreg": patcher.winreg,
+    }
+    try:
+        home = tmp / "home"
+        switcher = tmp / "switcher"
+        (switcher / "data").mkdir(parents=True)
+        os.environ["CODEX_PATCHER_HOME"] = str(home)
+        os.environ["CODEX_SWITCHER_HOME"] = str(switcher)
+        app_root = tmp / "Apps" / "Codex"
+        exe = app_root / "Codex.exe"
+        exe.parent.mkdir(parents=True)
+        exe.write_bytes(b"MZ")
+        (app_root / "resources").mkdir()
+        (app_root / "resources" / "app.asar").write_bytes(b"asar")
+
+        # Route flags and launcher env.
+        check(
+            "patcher tun route args",
+            patcher.build_launcher_route_args(9333, {"route_mode": "tun", "proxy": ""})
+            == ["--remote-debugging-port=9333", "--disable-quic", "--no-proxy-server"],
+        )
+        check(
+            "patcher upstream route args",
+            patcher.build_launcher_route_args(9333, {"route_mode": "upstream", "proxy": "http://127.0.0.1:10809"})
+            == ["--remote-debugging-port=9333", "--disable-quic", "--proxy-server=http://127.0.0.1:10809"],
+        )
+        for k in proxy_keys:
+            os.environ.pop(k, None)
+        try:
+            le = patcher._launcher_env({"route_mode": "upstream", "proxy": "http://127.0.0.1:10809"})
+            check(
+                "launcher upstream env sets proxy and loopback bypass",
+                le.get("HTTP_PROXY") == "http://127.0.0.1:10809"
+                and le.get("HTTPS_PROXY") == "http://127.0.0.1:10809"
+                and all(x in (le.get("NO_PROXY") or "") for x in ("127.0.0.1", "localhost", "::1")),
+                str({k: le.get(k) for k in ("HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY")}),
+            )
+            lt = patcher._launcher_env({"route_mode": "tun", "proxy": ""})
+            check(
+                "launcher tun env clears proxy vars",
+                all(not lt.get(k) for k in proxy_keys),
+                str({k: lt.get(k) for k in proxy_keys}),
+            )
+        finally:
+            for k in proxy_keys:
+                os.environ.pop(k, None)
+            for k, v in old_proxy_env.items():
+                if v is not None:
+                    os.environ[k] = v
+
+        events: list[tuple] = []
+        runtime_box = {"value": {"pid": os.getpid(), "port": 9444, "route_mode": "upstream", "proxy": "http://127.0.0.1:10809"}}
+        patcher.find_codex_apps = lambda include_shortcuts=False: [app_root]
+        patcher._read_switcher_runtime = lambda: dict(runtime_box["value"])
+        patcher._focus_codex_window = lambda procs: False
+
+        # 1) Existing Codex already serving CDP: reuse it, do not relaunch.
+        patcher._app_processes = lambda: [{"pid": 10, "cmdline": f'"{exe}" --remote-debugging-port=9444'}]
+        patcher.cdp_alive = lambda port, timeout=0.6: port == 9444
+        patcher.stop_codex_processes = lambda graceful_wait=1.5: events.append(("stop",))
+        patcher.subprocess.Popen = lambda *a, **k: events.append(("popen", a, k)) or types.SimpleNamespace(pid=1)
+        patcher.ensure_switcher_running = lambda dry_run=False: events.append(("sw", dry_run)) or True
+        res = patcher.launch_codex()
+        check(
+            "launcher reuses running CDP Codex",
+            res.get("ok") is True and res.get("already_running") is True and res.get("port") == 9444 and res.get("cdp") is True,
+            str(res),
+        )
+        check(
+            "launcher reuse starts switcher and does not relaunch",
+            any(e[0] == "sw" for e in events) and not any(e[0] in ("stop", "popen") for e in events),
+            str(events),
+        )
+
+        # 2) Bare Codex running: start switcher first, stop bare instance, relaunch with flags.
+        events.clear()
+        runtime_box["value"] = {}
+
+        def ensure_sw(dry_run=False):
+            events.append(("sw", dry_run))
+            if not runtime_box["value"]:
+                runtime_box["value"] = {
+                    "pid": os.getpid(),
+                    "port": 9555,
+                    "route_mode": "upstream",
+                    "proxy": "http://127.0.0.1:10809",
+                }
+            return True
+
+        patcher.ensure_switcher_running = ensure_sw
+        procs_box = {"procs": [{"pid": 11, "cmdline": f'"{exe}"'}]}
+
+        def fake_app_procs():
+            return list(procs_box["procs"])
+
+        def fake_stop(graceful_wait=1.5):
+            events.append(("stop",))
+            procs_box["procs"] = []
+
+        patcher._app_processes = fake_app_procs
+        patcher.stop_codex_processes = fake_stop
+        state = {"cdp": False}
+        patcher.cdp_alive = lambda port, timeout=0.6: bool(state["cdp"] and port == 9555)
+        popens: list[tuple] = []
+
+        def fake_popen(args, **kw):
+            popens.append((args, kw))
+            events.append(("popen", args))
+            state["cdp"] = True
+            return types.SimpleNamespace(pid=555)
+
+        patcher.subprocess.Popen = fake_popen
+        patcher.port_is_free = lambda port: True
+        patcher.read_debug_port = lambda: 9555
+        patcher.read_upstream_proxy = lambda: ""
+        patcher.write_debug_port = lambda p: True
+        res2 = patcher.launch_codex()
+        check(
+            "launcher starts switcher before bare relaunch",
+            events and events[0][0] == "sw" and any(e[0] == "stop" for e in events) and len(popens) == 1,
+            str(events),
+        )
+        args2, kw2 = popens[0]
+        check(
+            "launcher bare restart passes debug flags and route",
+            args2[0] == str(exe)
+            and "--remote-debugging-port=9555" in args2
+            and "--disable-quic" in args2
+            and "--proxy-server=http://127.0.0.1:10809" in args2,
+            str(args2),
+        )
+        check(
+            "launcher bare restart has loopback no_proxy env",
+            "127.0.0.1" in kw2.get("env", {}).get("NO_PROXY", "")
+            and kw2.get("env", {}).get("HTTP_PROXY") == "http://127.0.0.1:10809",
+            str({k: kw2.get("env", {}).get(k) for k in ("NO_PROXY", "HTTP_PROXY")}),
+        )
+        check(
+            "launcher bare restart reports cdp ok",
+            res2.get("ok") is True and res2.get("cdp") is True and res2.get("port") == 9555 and res2.get("switcher") is True,
+            str(res2),
+        )
+
+        # 3) Switcher autostart detection / registry write (fake winreg).
+        switcher_exe = tmp / "CodexAccountSwitcher.exe"
+        switcher_exe.write_bytes(b"MZ")
+        patcher.find_switcher_exe = lambda: None
+        check("autostart empty when switcher missing", patcher.ensure_switcher_autostart(dry_run=True) == "")
+
+        class FakeKey:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        fake_reg = types.SimpleNamespace(HKEY_CURRENT_USER=object(), REG_SZ=1, KEY_READ=1, KEY_SET_VALUE=2, values={})
+        fake_reg.OpenKey = lambda root, path, reserved=0, access=0: FakeKey()
+        fake_reg.QueryValueEx = lambda key, name: (fake_reg.values[name], 1) if name in fake_reg.values else (_ for _ in ()).throw(OSError())
+        fake_reg.SetValueEx = lambda key, name, reserved, typ, val: fake_reg.values.__setitem__(name, val)
+        patcher.winreg = fake_reg
+        patcher.find_switcher_exe = lambda: switcher_exe
+        cmd_dry = patcher.ensure_switcher_autostart(dry_run=True)
+        check(
+            "autostart dry-run reports planned command",
+            cmd_dry == f'"{switcher_exe}"' and patcher.RUN_NAME not in fake_reg.values,
+            f"{cmd_dry} {fake_reg.values}",
+        )
+        cmd_real = patcher.ensure_switcher_autostart(dry_run=False)
+        check(
+            "autostart writes switcher command",
+            cmd_real == f'"{switcher_exe}"' and fake_reg.values.get(patcher.RUN_NAME) == cmd_real,
+            f"{cmd_real} {fake_reg.values}",
+        )
+
+        # 4) Launcher main surfaces missing switcher / dead CDP instead of silent success.
+        def run_launch_main(fake_res):
+            saved_launch = patcher.launch_codex
+            saved_log = patcher.log
+            patcher.launch_codex = lambda dry_run=False: fake_res
+            patcher.log = lambda *a, **k: None
+            buf = io.StringIO()
+            try:
+                with contextlib.redirect_stdout(buf):
+                    rc = patcher.main(["--launch", "--no-ui"])
+            finally:
+                patcher.launch_codex = saved_launch
+                patcher.log = saved_log
+            return rc, buf.getvalue()
+
+        rc, out = run_launch_main({"ok": True, "switcher": False, "cdp": True, "port": 9555})
+        check("launcher main errors when switcher missing", rc == 1 and "не найден" in out, f"{rc} {out!r}")
+        rc, out = run_launch_main({"ok": False, "switcher": True, "cdp": False, "port": 9555})
+        check("launcher main errors when cdp missing", rc == 1 and "не ответил" in out, f"{rc} {out!r}")
+        rc, out = run_launch_main({"ok": True, "switcher": True, "cdp": True, "port": 9555})
+        check("launcher main succeeds when wired", rc == 0, f"{rc} {out!r}")
+    finally:
+        for k, v in saved.items():
+            if k == "Popen":
+                patcher.subprocess.Popen = v
+            elif k == "winreg":
+                patcher.winreg = v
+            elif k == "launch_codex":
+                patcher.launch_codex = v
+            else:
+                setattr(patcher, k, v)
         for k, v in old_env.items():
             if v is None:
                 os.environ.pop(k, None)
@@ -1370,6 +1936,8 @@ def main() -> int:
         test_expired_guard,
         test_login_error_path,
         test_windowless_login,
+        test_default_login_flow,
+        test_local_network_bypass,
         test_network_errors,
         test_netfix_route,
         test_reconcile,
@@ -1379,6 +1947,7 @@ def main() -> int:
         test_codex_discovery,
         test_codex_launch_and_guard,
         test_patcher,
+        test_patcher_launcher,
     ]
     try:
         for t in tests:

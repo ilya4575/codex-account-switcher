@@ -208,9 +208,6 @@
     user-select: text; font-variant-numeric: tabular-nums;
   }
   .port-input:focus { border-color: var(--blue); box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.16); }
-  .inapp-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 10px; }
-  .inapp-grid .wide { grid-column: 1 / -1; }
-  .inapp-grid .field-hidden { display: none; }
   .linkrow { display: flex; flex-wrap: wrap; gap: 4px; padding: 8px 8px; border-top: 1px solid var(--line); }
 
   .switch {
@@ -267,7 +264,7 @@
     <div class="banner-spin"></div>
     <div class="banner-body">
       <div class="banner-title" id="loginTitle">Вход в аккаунт</div>
-      <div class="banner-text" id="loginText">Заполняю данные в фоне, без окон…</div>
+      <div class="banner-text" id="loginText">Открываю браузер для входа…</div>
     </div>
     <div class="banner-actions">
       <button class="btn small" id="btnOpenLogin">Открыть в браузере</button>
@@ -313,30 +310,6 @@
       <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg>
       <span>Открыть Codex</span>
     </button>
-  </div>
-
-  <div class="card" id="inappCard">
-    <div class="srow srow-col">
-      <div class="srow-title">Вход без окон — в фоне</div>
-      <div class="srow-hint">Данные вводятся автоматически в фоне, без окон браузера. Если понадобится капча, телефон или 2FA — появится кнопка «Открыть в браузере».</div>
-      <div class="inapp-grid">
-        <select class="port-input" id="iaMode">
-          <option value="password">Email + пароль</option>
-          <option value="google">Google</option>
-        </select>
-        <select class="port-input" id="iaSms">
-          <option value="manual">Телефон: вручную</option>
-          <option value="5sim">Телефон: 5sim</option>
-          <option value="smsactivate">Телефон: sms-activate</option>
-        </select>
-        <input class="port-input ia-pw" id="iaEmail" placeholder="Email" autocomplete="off" spellcheck="false">
-        <input class="port-input ia-pw" id="iaPassword" type="password" placeholder="Пароль">
-        <input class="port-input ia-google field-hidden" id="iaGEmail" placeholder="Google email" autocomplete="off" spellcheck="false">
-        <input class="port-input ia-google field-hidden" id="iaGPassword" type="password" placeholder="Google пароль">
-        <input class="port-input wide" id="iaSmsKey" placeholder="SMS API-ключ (если нужен)" autocomplete="off">
-        <button class="btn primary wide" id="btnInApp">Войти в фоне</button>
-      </div>
-    </div>
   </div>
 
   <div class="section-title"><span>Аккаунты</span><span class="count" id="count">0</span></div>
@@ -561,19 +534,15 @@
       var loginText = $('loginText');
       var openBtn = $('btnOpenLogin');
       if (manual) {
-        loginTitle.textContent = 'Нужен вход в браузере';
-        var why = login.error ? ('Фоновый вход не удался: ' + login.error) : (login.hint || 'Нужен ручной шаг');
+        loginTitle.textContent = login.error ? 'Ошибка входа' : 'Нужен вход в браузере';
+        var why = login.error ? ('Не удалось войти: ' + login.error) : (login.hint || 'Нужен ручной шаг');
         loginText.textContent = why + (login.url && why.indexOf('браузере') === -1 ? ' — нажмите «Открыть в браузере».' : '');
         openBtn.classList.add('primary');
-      } else if (login.inapp) {
-        loginTitle.textContent = 'Вход в аккаунт';
-        loginText.textContent = login.hint || 'Заполняю данные в фоне, без окон…';
-        openBtn.classList.remove('primary');
       } else {
         loginTitle.textContent = 'Вход через браузер';
         loginText.textContent = login.url
           ? 'Завершите вход в открытой вкладке браузера. Если вкладка не открылась — нажмите «Открыть в браузере».'
-          : 'Готовлю ссылку для входа…';
+          : 'Открываю браузер для входа…';
         openBtn.classList.remove('primary');
       }
       openBtn.textContent = 'Открыть в браузере';
@@ -605,7 +574,7 @@
     var profiles = state.profiles || [];
     $('count').textContent = String(profiles.length) + ' / ' + (state.max_accounts || 100);
     if (!profiles.length) {
-      list.innerHTML = '<div class="empty">Пока нет аккаунтов.<br>Нажмите «Добавить аккаунт» — вход пройдёт в фоне, без окон.</div>';
+      list.innerHTML = '<div class="empty">Пока нет аккаунтов.<br>Нажмите «Добавить аккаунт» — откроется браузер для входа.</div>';
       return;
     }
     list.innerHTML = profiles.map(accountHtml).join('');
@@ -746,35 +715,10 @@
     });
 
     $('btnAdd').addEventListener('click', function () {
-      var card = $('inappCard');
-      if (card && card.scrollIntoView) card.scrollIntoView({ behavior: 'smooth', block: 'start' });
-      var isGoogle = $('iaMode').value === 'google';
-      var f = isGoogle ? $('iaGEmail') : $('iaEmail');
-      if (f) setTimeout(function () { try { f.focus(); } catch (e) {} }, 140);
+      // First-version flow: go straight to OAuth in the real browser (no form, no headless).
+      act('add_account');
     });
 
-    $('iaMode').addEventListener('change', function () {
-      var g = $('iaMode').value === 'google';
-      document.querySelectorAll('.ia-pw').forEach(function (el) { el.classList.toggle('field-hidden', g); });
-      document.querySelectorAll('.ia-google').forEach(function (el) { el.classList.toggle('field-hidden', !g); });
-    });
-    $('btnInApp').addEventListener('click', function () {
-      var mode = $('iaMode').value;
-      call('add_account_inapp',
-        $('iaEmail').value.trim(),
-        $('iaPassword').value,
-        mode,
-        $('iaGEmail').value.trim(),
-        $('iaGPassword').value,
-        '',
-        $('iaSms').value,
-        $('iaSmsKey').value.trim()
-      ).then(function (res) {
-        if (res && res.ok === false) showToast(res.message || 'Не удалось начать вход', 'error');
-        else showToast('Вхожу в аккаунт в фоне…', 'info');
-        refresh();
-      }).catch(function () { showToast('Нет связи с менеджером', 'error'); });
-    });
     $('btnRefresh').addEventListener('click', function () {
       refreshSpinUntil = Date.now() + 900;
       renderToolbar();

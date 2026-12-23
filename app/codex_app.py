@@ -13,6 +13,8 @@ import os
 import re
 import subprocess
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -386,15 +388,21 @@ def launch_app(app_dir: Path | None = None, port: int = DEBUG_PORT) -> subproces
 # --------------------------------------------------------------------------- CDP
 
 
+# Loopback CDP discovery must never go through the Windows/VPN system proxy:
+# requests/urllib honor the registry proxy by default, which turns 127.0.0.1:<port>
+# into a proxy request and makes a perfectly healthy Codex look "not answering".
+_LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
 def cdp_targets(port: int = DEBUG_PORT, timeout: float = 1.2) -> list[dict[str, Any]] | None:
     try:
-        r = requests.get(f"http://127.0.0.1:{port}/json", timeout=timeout)
-        if r.status_code == 200:
-            data = r.json()
+        with _LOCAL_OPENER.open(f"http://127.0.0.1:{port}/json", timeout=timeout) as r:
+            if int(getattr(r, "status", 0) or 0) != 200:
+                return None
+            data = json.loads(r.read().decode("utf-8", errors="replace"))
             return data if isinstance(data, list) else None
     except Exception:
         return None
-    return None
 
 
 def pick_page(targets: list[dict[str, Any]] | None) -> dict[str, Any] | None:
