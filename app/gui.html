@@ -525,6 +525,10 @@
       chip.className = 'chip on';
       chip.textContent = 'Codex подключён';
       sub.textContent = portInfo;
+    } else if (c.app_running && c.relaunch_hold) {
+      chip.className = 'chip off';
+      chip.textContent = 'Codex не отвечает';
+      sub.textContent = portInfo + ' · нажмите «Открыть Codex»';
     } else if (c.app_running) {
       chip.className = 'chip wait';
       chip.textContent = 'Подключение…';

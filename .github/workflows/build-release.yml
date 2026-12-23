@@ -31,13 +31,17 @@ jobs:
 
       - name: Build exe
         shell: powershell
-        run: powershell -ExecutionPolicy Bypass -File tools\build_exe.ps1
+        run: |
+          powershell -ExecutionPolicy Bypass -File tools\build_exe.ps1
+          powershell -ExecutionPolicy Bypass -File tools\build_patcher.ps1
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: CodexAccountSwitcher
-          path: dist/CodexAccountSwitcher.exe
+          path: |
+            dist/CodexAccountSwitcher.exe
+            dist/CodexPatcher.exe
 
       - name: Publish release
         if: startsWith(github.ref, 'refs/tags/') || inputs.tag != ''
@@ -45,5 +49,7 @@ jobs:
         with:
           tag_name: ${{ inputs.tag || github.ref_name }}
           name: Codex Account Switcher ${{ inputs.tag || github.ref_name }}
-          files: dist/CodexAccountSwitcher.exe
+          files: |
+            dist/CodexAccountSwitcher.exe
+            dist/CodexPatcher.exe
           generate_release_notes: true

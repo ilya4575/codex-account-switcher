@@ -23,6 +23,7 @@ from .netfix import ensure_proxy, proxy_env as _bypass_proxy_env
 from websockets.exceptions import ConnectionClosed
 from websockets.sync.client import connect as ws_connect
 
+from . import codex_discovery as _disc
 from .common import APP_NAME, DEBUG_PORT, log
 
 WINDOWS_APPS = Path(r"C:\Program Files\WindowsApps")
@@ -45,33 +46,45 @@ def _valid_package_dir(p: Path | None) -> Path | None:
     if p is None:
         return None
     try:
-        if (p / "app" / APP_NAME).exists():
-            return p
+        if _disc.find_exe(Path(p)) is not None:
+            return Path(p)
     except Exception:
         pass
     return None
 
 
-def find_app(refresh: bool = False) -> Path | None:
-    """Return the installed OpenAI.Codex package directory. Survives Store updates.
+def _cache_app(p: Path) -> Path:
+    _APP_CACHE["path"] = p
+    _APP_CACHE["at"] = time.time()
+    return p
 
-    Directly listing C:\\Program Files\\WindowsApps is denied for normal users, so the package
-    location comes from the running app process, then from the Appx package registration.
+
+def find_app(refresh: bool = False) -> Path | None:
+    """Return the installed Codex desktop app root. Supports Store and website builds.
+
+    Microsoft Store package layout: <root>\\app\\ChatGPT.exe
+    Website/standalone layout:      <root>\\ChatGPT.exe or <root>\\Codex.exe (plus resources)
+    Directly listing C:\\Program Files\\WindowsApps is denied for normal users, so Store
+    packages come from the running process, the AppModel registry, or PowerShell.
     """
-    # 1) Running desktop process: exe is <package>\app\ChatGPT.exe
+    # 1) Running desktop process (works for every install flavor, including standalone).
     for proc in app_processes():
-        exe = proc.get("exe") or ""
-        if exe:
-            p = _valid_package_dir(Path(exe).parent.parent)
-            if p:
-                _APP_CACHE["path"] = p
-                _APP_CACHE["at"] = time.time()
-                return p
+        p = _disc.root_from_exe(proc.get("exe") or "")
+        if p:
+            return _cache_app(p)
     # 2) Cached location (valid while that package version is installed)
     cached = _valid_package_dir(_APP_CACHE.get("path"))
     if cached and not refresh:
         return cached
-    # 3) Store package registration through PowerShell (Appx module)
+    # 3) Fast registry + known folders discovery (no PowerShell startup cost).
+    try:
+        apps = _disc.discover_apps()
+        if apps:
+            log(f"find_app: found {apps[0]} ({_disc.find_exe(apps[0])})")
+            return _cache_app(apps[0])
+    except Exception as e:
+        log(f"find_app: fast discovery failed: {e}")
+    # 4) Store package registration through PowerShell (Appx module), any OpenAI package.
     try:
         cmd = [
             "powershell",
@@ -80,7 +93,7 @@ def find_app(refresh: bool = False) -> Path | None:
             "-ExecutionPolicy",
             "Bypass",
             "-Command",
-            "(Get-AppxPackage -Name OpenAI.Codex | Select-Object -First 1 -ExpandProperty InstallLocation)",
+            "Get-AppxPackage | Where-Object { $_.Name -like '*Codex*' -or $_.Name -like '*ChatGPT*' } | Select-Object -ExpandProperty InstallLocation",
         ]
         out = subprocess.run(
             cmd,
@@ -89,14 +102,13 @@ def find_app(refresh: bool = False) -> Path | None:
             timeout=15,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         ).stdout.strip()
-        if out:
-            p = _valid_package_dir(Path(out))
+        for line in out.splitlines():
+            p = _valid_package_dir(Path(line.strip()))
             if p:
-                _APP_CACHE["path"] = p
-                _APP_CACHE["at"] = time.time()
-                return p
+                log(f"find_app: Appx lookup found {p}")
+                return _cache_app(p)
     except Exception as e:
-        log(f"find_app: package registration lookup failed: {e}")
+        log(f"find_app: Appx lookup failed: {e}")
     return cached
 
 
@@ -105,9 +117,13 @@ def app_server_exe(app_dir: Path | None = None) -> Path | None:
     if app_dir is None:
         app_dir = find_app()
     if app_dir:
-        bundled = app_dir / "app" / "resources" / "codex.exe"
-        if bundled.exists():
-            return bundled
+        for bundled in (
+            app_dir / "app" / "resources" / "codex.exe",  # Store package
+            app_dir / "resources" / "codex.exe",  # website / standalone install
+            app_dir / "resources" / "bin" / "codex.exe",
+        ):
+            if bundled.exists():
+                return bundled
     try:
         bins = [p / "codex.exe" for p in LOCAL_CODEX_BIN.iterdir() if (p / "codex.exe").exists()]
         if bins:
@@ -158,12 +174,16 @@ def app_processes() -> list[dict[str, Any]]:
     out = []
     for p in psutil.process_iter():
         try:
-            if (p.name() or "").lower() != APP_NAME.lower():
+            if (p.name() or "").lower() not in _disc.APP_EXE_NAMES_LOWER:
                 continue
         except Exception:
             continue
         info = _proc_info(p)
-        if info and ("WindowsApps" in info["exe"].lower() or "openai.codex" in info["exe"].lower()):
+        if not info:
+            continue
+        # Validate the actual install layout (Electron resources), not just the path prefix:
+        # this accepts Store packages and website installs while excluding codex.exe CLI/server.
+        if _disc.root_from_exe(info.get("exe")) is not None:
             out.append(info)
     return out
 
@@ -323,9 +343,9 @@ def app_window_visible(pids: set[int] | None = None) -> bool:
 
 def launch_app(app_dir: Path | None = None, port: int = DEBUG_PORT) -> subprocess.Popen:
     app_dir = app_dir or find_app()
-    if not app_dir:
-        raise RuntimeError("Codex app package not found in WindowsApps")
-    exe = app_dir / "app" / APP_NAME
+    exe = _disc.find_exe(app_dir)
+    if not exe:
+        raise RuntimeError("Codex app executable not found")
     flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
     env = os.environ.copy()
     from . import netfix
@@ -350,10 +370,10 @@ def launch_app(app_dir: Path | None = None, port: int = DEBUG_PORT) -> subproces
             args = base + [f"--proxy-server={proxy_url}"]
         else:
             args = base
-    log(f"launch: route={route['mode']} ({route['label']})")
+    log(f"launch: {exe} route={route['mode']} ({route['label']})")
     return subprocess.Popen(
         args,
-        cwd=str(app_dir / "app"),
+        cwd=str(exe.parent),
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,

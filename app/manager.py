@@ -28,6 +28,7 @@ from .codex_app import (
     CDP,
     app_processes,
     app_server_processes,
+    app_window_visible,
     cdp_targets,
     find_app,
     focus_app_window,
@@ -80,6 +81,7 @@ from .upstream import (
 
 UI_JS_PATH = APP_DIR / "switcher_ui.js"
 SHOW_WINDOW_FLAG = DATA_DIR / "show_window.flag"
+MAX_RELAUNCH_ATTEMPTS = 2
 
 
 def _plan_label(plan: str) -> str:
@@ -326,6 +328,10 @@ class Manager:
         self.no_cdp_since: float | None = None
         self.ever_attached = False
         self.last_attach_err = 0.0
+        # Bounded retry guard: relaunching is useful once or twice, an endless kill loop is not.
+        self.relaunch_attempts = 0
+        self.relaunch_hold = False
+        self.last_launch_error = ""
 
         self.ui_check_next = 0.0
         self.next_sync = 0.0
@@ -377,7 +383,7 @@ class Manager:
             if port_is_free(saved):
                 return saved
             log(f"cdp: saved port {saved} is busy; picking a free one")
-        port = pick_free_port()
+        port = DEBUG_PORT if port_is_free(DEBUG_PORT) else pick_free_port()
         try:
             self.store.update_settings(debug_port=port)
         except Exception as e:
@@ -409,6 +415,7 @@ class Manager:
             new_port = pick_free_port()
             self.store.update_settings(cdp_port_mode="auto", debug_port=new_port)
         self.port = new_port
+        self._reset_relaunch_guard()
         log(f"cdp: port -> {new_port} (mode={'manual' if requested else 'auto'}, was {old_port})")
         if new_port != old_port:
             was_running = self.cdp is not None or bool(app_processes())
@@ -508,6 +515,11 @@ class Manager:
         return True, info["label"]
 
     # ------------------------------------------------------------------ startup / app lifecycle
+    def _reset_relaunch_guard(self) -> None:
+        self.relaunch_attempts = 0
+        self.relaunch_hold = False
+        self.last_launch_error = ""
+
     def startup_launch(self) -> None:
         if getattr(self, "paused", False):
             log("startup: paused; not launching Codex")
@@ -520,22 +532,70 @@ class Manager:
         if not self.store.data.get("launch_app_on_start", True):
             return
         try:
+            self._reset_relaunch_guard()
             appdir = find_app()
             if not appdir:
-                log("startup: OpenAI.Codex package not found")
+                self.last_launch_error = "приложение Codex не найдено"
+                log("startup: Codex app not found (Store package or standalone install)")
                 return
             self.grace_until = time.time() + 24.0
+            self.no_cdp_since = None
             p = launch_app(appdir, self.port)
-            log(f"startup: launched Codex {appdir.name} pid={p.pid} port={self.port}")
+            log(f"startup: launched Codex {appdir} pid={p.pid} port={self.port}")
         except Exception as e:
             self.grace_until = 0.0
+            self.last_launch_error = str(e)
             log(f"startup: launch failed: {e}")
+
+    def _relaunch_with_debug_port(self, reason: str) -> subprocess.Popen | None:
+        """Stop a Codex process that has no CDP port and launch it again with flags.
+
+        Returns the Popen on success; raises on launch errors. Caller must hold op_lock.
+        """
+        attempt = int(getattr(self, "relaunch_attempts", 0)) + 1
+        self.relaunch_attempts = attempt
+        log(f"{reason}: stopping Codex and relaunching with --remote-debugging-port (attempt {attempt}/{MAX_RELAUNCH_ATTEMPTS}, port {self.port})")
+        stop_app(graceful_wait=1.2)
+        self._drop_cdp()
+        mode = str(self.store.get_setting("cdp_port_mode", "auto") or "auto") if hasattr(self, "store") else "auto"
+        if attempt > 1 and mode != "manual":
+            new_port = pick_free_port()
+            if new_port != self.port:
+                log(f"relaunch: previous port {self.port} did not answer; trying auto port {new_port}")
+                self.port = new_port
+                try:
+                    self.store.update_settings(debug_port=new_port)
+                except Exception as e:
+                    log(f"relaunch: could not save new port: {e}")
+        appdir = find_app()
+        if not appdir:
+            raise RuntimeError("Codex не найден среди установленных приложений")
+        self.grace_until = time.time() + 24.0
+        self.no_cdp_since = None
+        p = launch_app(appdir, self.port)
+        self.last_launch_error = ""
+        log(f"relaunch: launched Codex {appdir} pid={p.pid} port={self.port}")
+        return p
+
+    def _hold_relaunch(self) -> None:
+        if getattr(self, "relaunch_hold", False):
+            return
+        self.relaunch_hold = True
+        self.no_cdp_since = None
+        msg = (
+            f"Codex не отвечает на порту отладки {self.port} после {self.relaunch_attempts} попыток. "
+            "Автоперезапуск остановлен — нажмите «Открыть Codex» или перезапустите его вручную."
+        )
+        log("relaunch: giving up automatically; " + msg)
+        self._push_notice(msg, "error")
 
     def _manage_app_processes(self, t: float) -> None:
         """Called when CDP is unavailable and no switch is in progress."""
         procs = app_processes()
         if not procs:
             self.no_cdp_since = None
+            if getattr(self, "relaunch_attempts", 0) or getattr(self, "relaunch_hold", False):
+                self._reset_relaunch_guard()
             return
         if getattr(self, "paused", False):
             self.no_cdp_since = None
@@ -554,23 +614,22 @@ class Manager:
                 return
         except Exception:
             pass
-        # App is running without a reachable debugging port (e.g. started from the Store shortcut).
+        if getattr(self, "relaunch_hold", False):
+            return
         if not self.op_lock.acquire(blocking=False):
             return
         try:
-            log("Codex is running without CDP; relaunching with --remote-debugging-port")
-            stop_app(graceful_wait=1.2)
-            appdir = find_app()
-            if not appdir:
-                log("relaunch: package not found")
+            if getattr(self, "relaunch_attempts", 0) >= MAX_RELAUNCH_ATTEMPTS:
+                self._hold_relaunch()
                 return
-            self.grace_until = time.time() + 24.0
-            p = launch_app(appdir, self.port)
-            self.no_cdp_since = None
-            log(f"relaunch: launched Codex pid={p.pid} port={self.port}")
+            self._relaunch_with_debug_port("Codex is running without CDP")
         except Exception as e:
+            self.last_launch_error = str(e)
             log(f"relaunch failed: {e}")
-            self.grace_until = 0.0
+            self.grace_until = time.time() + 8.0
+            self.no_cdp_since = None
+            if getattr(self, "relaunch_attempts", 0) >= MAX_RELAUNCH_ATTEMPTS:
+                self._hold_relaunch()
         finally:
             self.op_lock.release()
 
@@ -606,6 +665,7 @@ class Manager:
             self.grace_until = 0.0
             self.no_cdp_since = None
             self.ever_attached = True
+            self._reset_relaunch_guard()
             self.last_sig = None
             self.ui_check_next = 0.0
             log(f"attached to renderer: {target.get('url', '')[:100]}")
@@ -1334,10 +1394,12 @@ class Manager:
             self._drop_cdp()
             self.no_cdp_since = None
             self.grace_until = 0.0
+            self._reset_relaunch_guard()
             log("pause ON: Codex is not launched, relaunched, auto-switched or injected")
             self._push_notice("Пауза: Codex не трогаю — не запускаю и не перезапускаю", "info")
         else:
             self.no_cdp_since = None
+            self._reset_relaunch_guard()
             log("pause OFF: management resumed")
             self._push_notice("Пауза снята: снова слежу за Codex", "info")
         self.ui_check_next = 0.0
@@ -1560,6 +1622,7 @@ class Manager:
             "port": self.port,
             "manual_port": manual_port,
             "ever_attached": bool(getattr(self, "ever_attached", False)),
+            "relaunch_hold": bool(getattr(self, "relaunch_hold", False)),
         }
         state["route"] = netfix.route_info()
         state["paused"] = bool(getattr(self, "paused", False))
@@ -1580,20 +1643,59 @@ class Manager:
         state["version"] = APP_VERSION
         return state
 
-    def open_codex(self) -> None:
-        if focus_app_window():
-            return
+    def open_codex(self) -> dict[str, Any]:
+        """Open/focus Codex. If it runs without CDP, relaunch it once with debug flags."""
+        if self.busy is not None:
+            return {"ok": False, "message": "Дождитесь завершения текущей операции"}
+        if self.cdp is not None:
+            ok = focus_app_window()
+            log(f"open_codex: already connected; focus={'ok' if ok else 'no-window'}")
+            return {"ok": True}
+        if getattr(self, "paused", False):
+            if app_processes():
+                focus_app_window()
+                return {"ok": True, "message": "Пауза: Codex не трогаю"}
+            return {"ok": False, "message": "Пауза: Codex не запускаю. Сначала снимите паузу."}
+        if not self.op_lock.acquire(timeout=2.0):
+            return {"ok": False, "message": "Дождитесь завершения текущей операции"}
         try:
+            if self.cdp is not None:
+                focus_app_window()
+                return {"ok": True}
+            procs = app_processes()
+            if procs and time.time() < self.grace_until:
+                # Our own launch is still starting up; do not kill it on an impatient click.
+                focus_app_window()
+                return {"ok": True, "message": "Codex запускается…"}
             appdir = find_app()
             if not appdir:
-                log("tray: OpenAI.Codex package not found")
-                return
-            self.grace_until = time.time() + 24.0
-            p = launch_app(appdir, self.port)
+                msg = "Codex не найден. Установите приложение Codex или перезапустите патчер."
+                self._push_notice(msg, "error")
+                log("open_codex: " + msg)
+                return {"ok": False, "message": msg}
+            self._reset_relaunch_guard()
+            if procs:
+                self._relaunch_with_debug_port("open_codex: running without CDP")
+            else:
+                self.grace_until = time.time() + 24.0
+                self.no_cdp_since = None
+                p = launch_app(appdir, self.port)
+                self.last_launch_error = ""
+                log(f"open_codex: launched Codex {appdir} pid={p.pid} port={self.port}")
             self.no_cdp_since = None
-            log(f"tray: launched Codex pid={p.pid} port={self.port}")
+            self.ui_check_next = 0.0
+            return {"ok": True, "message": "Запускаю Codex…"}
         except Exception as e:
-            log(f"tray: launch Codex failed: {e}")
+            self.last_launch_error = str(e)
+            msg = "Не удалось запустить Codex: " + _short_error(e)
+            self._push_notice(msg, "error")
+            log("open_codex failed: " + traceback.format_exc()[:700])
+            return {"ok": False, "message": msg}
+        finally:
+            try:
+                self.op_lock.release()
+            except RuntimeError:
+                pass
 
     def _update_tray_tip(self) -> None:
         tray = getattr(self, "tray", None)

@@ -859,7 +859,10 @@ def test_gui_state() -> None:
     m = bare_manager(st)
     m.cdp = None
     gs = m.gui_state()
-    check("gui state connection block", set(gs["connection"]) >= {"attached", "app_running", "port", "manual_port", "ever_attached"})
+    check(
+        "gui state connection block",
+        set(gs["connection"]) >= {"attached", "app_running", "port", "manual_port", "ever_attached", "relaunch_hold"},
+    )
     check("gui state settings block", gs["settings"]["show_pill"] is True and "launch_app_on_start" in gs["settings"])
     check("gui state login block", gs["login"] == {"active": False, "url": None, "inapp": False, "manual": False, "error": "", "hint": ""})
     check("gui state route block", "route" in gs and "label" in gs["route"] and "mode" in gs["route"])
@@ -942,6 +945,412 @@ def test_project_paths() -> None:
     check("debug port fallback 9333", common.DEBUG_PORT == 9333)
 
 
+def test_codex_discovery() -> None:
+    import shutil
+
+    from app import codex_discovery as disc
+
+    tmp = Path(tempfile.mkdtemp(prefix="dd-disc-"))
+    saved = (
+        disc.appx_roots_from_registry,
+        disc.uninstall_roots_from_registry,
+        disc.app_paths_from_registry,
+        disc.known_install_bases,
+    )
+
+    def mk_app(root: Path, rel_exe: str) -> Path:
+        exe = root / rel_exe
+        exe.parent.mkdir(parents=True, exist_ok=True)
+        exe.write_bytes(b"MZ")
+        res = exe.parent / "resources"
+        res.mkdir(parents=True, exist_ok=True)
+        (res / "app.asar").write_bytes(b"asar")
+        return exe
+
+    try:
+        store_root = tmp / "StorePkg" / "OpenAI.Codex_1.0_x64__abc"
+        store_exe = mk_app(store_root, "app/ChatGPT.exe")
+        codex_root = tmp / "Vendor" / "Codex"
+        codex_exe = mk_app(codex_root, "Codex.exe")
+        squirrel_root = tmp / "SquirrelCodex" / "app-1.2.3"
+        squirrel_exe = mk_app(squirrel_root, "ChatGPT.exe")
+        chatgpt_root = tmp / "ChatGPTApp" / "ChatGPT"
+        chatgpt_exe = mk_app(chatgpt_root, "ChatGPT.exe")
+        other_root = tmp / "Programs" / "OtherApp"
+        mk_app(other_root, "Other.exe")
+        fake_root = tmp / "Fake" / "Codex"
+        fake_root.mkdir(parents=True, exist_ok=True)
+        (fake_root / "Codex.exe").write_bytes(b"MZ")
+
+        check("discovery finds store app exe", disc.find_exe(store_root) == store_exe)
+        check("discovery finds standalone codex.exe", disc.find_exe(codex_root) == codex_exe)
+        check("discovery finds squirrel layout", disc.find_exe(squirrel_root) == squirrel_exe)
+        check("discovery rejects non-electron folder", disc.find_exe(fake_root) is None)
+        check("discovery rejects other electron exe", disc.find_exe(other_root) is None)
+        check("root_from_exe store layout", disc.root_from_exe(store_exe) == store_root)
+        check("root_from_exe standalone layout", disc.root_from_exe(codex_exe) == codex_root)
+        check("root_from_exe non-app exe", disc.root_from_exe("C:\\Windows\\notepad.exe") is None)
+
+        disc.appx_roots_from_registry = lambda: []
+        disc.uninstall_roots_from_registry = lambda: []
+        disc.app_paths_from_registry = lambda: []
+        disc.known_install_bases = lambda: []
+        apps = disc.discover_apps(extra_bases=[(tmp, 4)])
+        check(
+            "discover synthetic apps all found",
+            set(apps) == {store_root, codex_root, squirrel_root, chatgpt_root},
+            str(apps),
+        )
+        check("discover ranks store codex first", apps and apps[0] == store_root, str(apps))
+        check("discover deprioritizes chatgpt-only path", apps and apps[-1] == chatgpt_root, str(apps))
+        extra = disc.discover_apps(extra_bases=[(tmp / "Programs", 3)])
+        check("discover ignores unrelated electron apps", all("otherapp" not in str(a).lower() for a in extra))
+    finally:
+        (
+            disc.appx_roots_from_registry,
+            disc.uninstall_roots_from_registry,
+            disc.app_paths_from_registry,
+            disc.known_install_bases,
+        ) = saved
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_codex_launch_and_guard() -> None:
+    import shutil
+    import types
+
+    from app import codex_app, manager as mm
+    from app import netfix
+
+    tmp = Path(tempfile.mkdtemp(prefix="dd-launch-"))
+    orig_popen = codex_app.subprocess.Popen
+    orig_route = netfix.resolve_route
+    orig_log = codex_app.log
+    orig_apps = mm.app_processes
+    orig_vis = mm.app_window_visible
+    orig_stop = mm.stop_app
+    orig_find = mm.find_app
+    orig_launch = mm.launch_app
+    m = None
+    try:
+        root = tmp / "Programs" / "Codex"
+        exe = root / "Codex.exe"
+        exe.parent.mkdir(parents=True, exist_ok=True)
+        exe.write_bytes(b"MZ")
+        (root / "resources").mkdir()
+        (root / "resources" / "app.asar").write_bytes(b"asar")
+        (root / "resources" / "codex.exe").write_bytes(b"MZ")
+        check("standalone bundled codex.exe found", codex_app.app_server_exe(root) == root / "resources" / "codex.exe")
+
+        calls: list[tuple[list[str], dict]] = []
+        codex_app.log = lambda *a, **k: None
+        codex_app.subprocess.Popen = lambda args, **kw: calls.append((args, kw)) or types.SimpleNamespace(pid=4242)
+        netfix.resolve_route = lambda force=True: {"mode": "upstream", "proxy": "http://127.0.0.1:10809", "label": "proxy"}
+        p = codex_app.launch_app(root, 9555)
+        args, kw = calls[-1]
+        check("launch standalone returns popen", p.pid == 4242)
+        check(
+            "launch standalone args with upstream proxy",
+            args[0] == str(exe)
+            and "--remote-debugging-port=9555" in args
+            and "--disable-quic" in args
+            and "--proxy-server=http://127.0.0.1:10809" in args,
+            str(args),
+        )
+        check("launch standalone cwd is exe dir", kw.get("cwd") == str(exe.parent))
+
+        netfix.resolve_route = lambda force=True: {"mode": "tun", "proxy": "", "label": "tun"}
+        codex_app.launch_app(root, 9666)
+        args2, _ = calls[-1]
+        check(
+            "launch tun route uses no-proxy-server",
+            "--no-proxy-server" in args2 and not any(a.startswith("--proxy-server=") for a in args2),
+            str(args2),
+        )
+        try:
+            codex_app.launch_app(tmp / "missing", 9777)
+            missing_failed = False
+        except RuntimeError:
+            missing_failed = True
+        check("launch missing exe raises", missing_failed)
+
+        # Manager relaunch loop guard: at most 2 attempts, then hold + error notice.
+        codex_app.subprocess.Popen = orig_popen
+        netfix.resolve_route = orig_route
+        codex_app.log = orig_log
+        st = StubStore([prof("a", "a@example.com", None)], "a")
+        m = bare_manager(st)
+        m.cdp = None
+        m.grace_until = 0.0
+        m.no_cdp_since = None
+        m.relaunch_attempts = 0
+        m.relaunch_hold = False
+        m.last_launch_error = ""
+        notices: list[tuple[str, str]] = []
+        m._push_notice = lambda text, level="info": notices.append((text, level))
+        mm.app_processes = lambda: [{"pid": 1, "ppid": 0, "exe": str(exe)}]
+        mm.app_window_visible = lambda pids=None: True
+        mm.stop_app = lambda graceful_wait=1.2: 0.1
+        mm.find_app = lambda *a, **k: root
+        launches: list[tuple[str, int]] = []
+
+        class _FakeProc:
+            pid = 777
+
+        mm.launch_app = lambda appdir, port: launches.append((str(appdir), port)) or _FakeProc()
+
+        t0 = time.time()
+        m._manage_app_processes(t0)
+        check("guard waits for no-cdp grace", not launches and m.no_cdp_since == t0)
+        m._manage_app_processes(t0 + 3.1)
+        check("guard first relaunch with debug port", len(launches) == 1 and m.relaunch_attempts == 1)
+        m._manage_app_processes(t0 + 10.0)
+        check("guard respects startup grace after relaunch", len(launches) == 1)
+        grace1 = m.grace_until
+        m._manage_app_processes(grace1 + 0.1)
+        check("guard re-arms no-cdp timer after grace", m.no_cdp_since == grace1 + 0.1)
+        m._manage_app_processes(grace1 + 3.2)
+        check("guard second relaunch", len(launches) == 2 and m.relaunch_attempts == 2, str(launches))
+        grace2 = m.grace_until
+        m._manage_app_processes(grace2 + 0.1)
+        m._manage_app_processes(grace2 + 3.2)
+        check("guard caps relaunch attempts", len(launches) == 2 and m.relaunch_hold is True)
+        check("guard hold pushes error notice", bool(notices) and notices[-1][1] == "error" and "2" in notices[-1][0], str(notices))
+        m._manage_app_processes(grace2 + 30.0)
+        check("guard stays held without relaunch", len(launches) == 2)
+        check("guard op_lock released", not m.op_lock.locked())
+
+        mm.app_processes = lambda: []
+        m._manage_app_processes(grace2 + 31.0)
+        check("guard resets when app stops", m.relaunch_hold is False and m.relaunch_attempts == 0)
+
+        # open_codex feedback: not found -> visible error, paused -> refuses to launch.
+        m.cdp = None
+        m.grace_until = 0.0
+        mm.app_processes = lambda: []
+        mm.find_app = lambda *a, **k: None
+        res = m.open_codex()
+        check("open_codex not found reports error", res.get("ok") is False and "не найден" in res.get("message", "").lower(), str(res))
+        check("open_codex not found pushes notice", notices[-1][1] == "error")
+        m.paused = True
+        res_p = m.open_codex()
+        check("open_codex paused refuses launch", res_p.get("ok") is False and "пауза" in res_p.get("message", "").lower(), str(res_p))
+        m.paused = False
+        check("gui state source exposes relaunch_hold", "relaunch_hold" in manager_mod.Manager.gui_state.__code__.co_consts)
+    finally:
+        codex_app.subprocess.Popen = orig_popen
+        netfix.resolve_route = orig_route
+        codex_app.log = orig_log
+        mm.app_processes = orig_apps
+        mm.app_window_visible = orig_vis
+        mm.stop_app = orig_stop
+        mm.find_app = orig_find
+        mm.launch_app = orig_launch
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_patcher() -> None:
+    import shutil
+    import subprocess
+
+    from app import patcher
+
+    tmp = Path(tempfile.mkdtemp(prefix="dd-patch-"))
+    env_names = ("CODEX_PATCHER_HOME", "CODEX_SWITCHER_HOME")
+    old_env = {k: os.environ.get(k) for k in env_names}
+    saved_find = patcher.find_codex_apps
+    saved_shortcut_targets = patcher.discover_shortcut_targets
+    saved_running = patcher.running_app_roots
+    saved_saved = patcher._load_saved_roots
+    saved_install = patcher.install_self_copy
+    saved_patch_shortcuts = patcher.patch_shortcuts
+    saved_run_entries = patcher.patch_run_entries
+    saved_autostart = patcher.ensure_switcher_autostart
+    saved_save_roots = patcher._save_saved_roots
+    try:
+        home = tmp / "home"
+        switcher = tmp / "switcher"
+        (switcher / "data").mkdir(parents=True)
+        os.environ["CODEX_PATCHER_HOME"] = str(home)
+        os.environ["CODEX_SWITCHER_HOME"] = str(switcher)
+        profiles_path = switcher / "data" / "profiles.json"
+        profiles_path.write_text(json.dumps({"debug_port": 9555, "upstream_proxy": "http://127.0.0.1:10809"}), encoding="utf-8")
+        check("patcher reads saved debug port", patcher.read_debug_port() == 9555)
+        check("patcher reads upstream proxy", patcher.read_upstream_proxy() == "http://127.0.0.1:10809")
+        profiles_path.write_text(json.dumps({"debug_port": 80, "upstream_proxy": "off"}), encoding="utf-8")
+        check("patcher ignores invalid port", patcher.read_debug_port() == 9333)
+        check("patcher ignores off proxy", patcher.read_upstream_proxy() == "")
+        profiles_path.write_text(json.dumps({"debug_port": "abc", "upstream_proxy": "127.0.0.1:10809"}), encoding="utf-8")
+        check("patcher falls back on bad values", patcher.read_debug_port() == 9333 and patcher.read_upstream_proxy() == "")
+        profiles_path.write_text(json.dumps({"debug_port": 9555, "upstream_proxy": "http://127.0.0.1:10809"}), encoding="utf-8")
+
+        check(
+            "patcher builds base launch args",
+            patcher.build_launch_args(9555, "") == ["--remote-debugging-port=9555", "--disable-quic"],
+        )
+        check(
+            "patcher builds proxy launch args",
+            patcher.build_launch_args(9555, "http://127.0.0.1:10809")
+            == ["--remote-debugging-port=9555", "--disable-quic", "--proxy-server=http://127.0.0.1:10809"],
+        )
+
+        app_root = tmp / "Apps" / "Codex"
+        exe = app_root / "Codex.exe"
+        exe.parent.mkdir(parents=True, exist_ok=True)
+        exe.write_bytes(b"MZ")
+        (app_root / "resources").mkdir()
+        (app_root / "resources" / "app.asar").write_bytes(b"asar")
+
+        patcher.find_codex_apps = lambda include_shortcuts=False: [app_root]
+        dry = patcher.launch_codex(dry_run=True)
+        check(
+            "patcher launcher dry-run uses exe port proxy",
+            dry.get("ok") is True
+            and dry.get("exe") == str(exe)
+            and "--remote-debugging-port=9555" in dry.get("args", [])
+            and "--proxy-server=http://127.0.0.1:10809" in dry.get("args", []),
+            str(dry),
+        )
+
+        quoted = f'"{exe}" --remote-debugging-port=9555'
+        check("patcher parses quoted command", patcher._exe_from_command(quoted) == exe)
+        check("patcher matches codex exe command", patcher._matches_codex_command(quoted, set(), []))
+        check("patcher does not match notepad", not patcher._matches_codex_command('"C:\\Windows\\notepad.exe"', set(), []))
+        updater = app_root / "Update.exe"
+        updater.write_bytes(b"MZ")
+        check(
+            "patcher matches updater inside root",
+            patcher._matches_codex_command(f'"{updater}" --processStart Codex.exe', set(), [str(app_root).lower()]),
+        )
+
+        patcher.running_app_roots = lambda: []
+        patcher._load_saved_roots = lambda: []
+        patcher.discover_shortcut_targets = lambda: [str(exe)]
+        import app.codex_discovery as _d
+
+        old_discover = _d.discover_apps
+        _d.discover_apps = lambda **k: []
+        try:
+            apps = patcher.find_codex_apps()
+            check("patcher discovers app from shortcuts alone", apps == [app_root], str(apps))
+        finally:
+            _d.discover_apps = old_discover
+        patcher._load_saved_roots = saved_saved
+        patcher._save_saved_roots([app_root])
+        check("patcher saves roots file", patcher._load_saved_roots() == [app_root], str(patcher._load_saved_roots()))
+        patcher._load_saved_roots = lambda: []
+
+        # Real shortcut fixtures in a temp sandbox.
+        desktop = tmp / "Desktop"
+        start = tmp / "StartMenu" / "Programs"
+        desktop.mkdir()
+        start.mkdir(parents=True)
+        launcher = home / "CodexPatcher.exe"
+        launcher.parent.mkdir(parents=True, exist_ok=True)
+        launcher.write_bytes(b"MZ")
+        notepad = Path(r"C:\Windows\notepad.exe")
+
+        def ps_quote(s: str) -> str:
+            return "'" + str(s).replace("'", "''") + "'"
+
+        def run_ps(body: str) -> str:
+            runner = tmp / "run.ps1"
+            runner.write_text("$ErrorActionPreference = 'Stop'\n" + body, encoding="utf-8-sig")
+            proc = subprocess.run(
+                ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(runner)],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            if proc.returncode != 0:
+                raise RuntimeError(proc.stderr[:400])
+            return proc.stdout
+
+        make_lnks = f"""
+$sh = New-Object -ComObject WScript.Shell
+function Make-Lnk($path, $target, $arguments) {{
+  $s = $sh.CreateShortcut($path)
+  $s.TargetPath = $target
+  $s.Arguments = $arguments
+  $s.Save()
+}}
+Make-Lnk {ps_quote(str(desktop / "Codex.lnk"))} {ps_quote(str(exe))} ''
+Make-Lnk {ps_quote(str(start / "ChatGPT.lnk"))} {ps_quote(str(exe))} ''
+Make-Lnk {ps_quote(str(start / "Notepad.lnk"))} {ps_quote(str(notepad))} ''
+Make-Lnk {ps_quote(str(desktop / "Notepad.lnk"))} {ps_quote(str(notepad))} ''
+"""
+        run_ps(make_lnks)
+
+        def read_lnk(path: Path) -> tuple[str, str, str, str]:
+            out = run_ps(
+                f"$sh = New-Object -ComObject WScript.Shell\n"
+                f"$s = $sh.CreateShortcut({ps_quote(str(path))})\n"
+                f"Write-Output ([string]$s.TargetPath + '|' + [string]$s.Arguments + '|' + [string]$s.IconLocation + '|' + [string]$s.WorkingDirectory)\n"
+            )
+            parts = out.strip().split("|")
+            return (parts + ["", "", "", ""])[0:4]
+
+        res = patcher.patch_shortcuts([str(exe)], str(launcher), search_dirs=[desktop, start], desktop=desktop)
+        changed_lower = {Path(p).name.lower() for p in res["changed"]}
+        check("patcher rewrites codex shortcuts", changed_lower == {"codex.lnk", "chatgpt.lnk"}, str(res))
+        check("patcher shortcut patch has no errors", not res["errors"], str(res["errors"]))
+        check("patcher does not report created when desktop patched", not res["created"], str(res["created"]))
+        tgt, args, icon, work = read_lnk(desktop / "Codex.lnk")
+        check(
+            "patched shortcut points to launcher --launch",
+            Path(tgt).resolve() == launcher.resolve() and args == "--launch" and Path(work).resolve() == launcher.parent.resolve(),
+            f"{tgt}|{args}|{work}",
+        )
+        check("patched shortcut icon set", bool(icon) and icon.lower() not in (",0", ""), icon)
+        tgt_np, args_np, _, _ = read_lnk(desktop / "Notepad.lnk")
+        check("unrelated shortcut untouched", Path(tgt_np).name.lower() == "notepad.exe" and args_np == "")
+
+        res2 = patcher.patch_shortcuts([str(exe)], str(launcher), search_dirs=[desktop, start], desktop=desktop)
+        check("patcher shortcut patch idempotent", not res2["changed"] and not res2["created"] and not res2["errors"], str(res2))
+
+        (desktop / "Codex.lnk").unlink()
+        res3 = patcher.patch_shortcuts(
+            [str(exe)], str(launcher), search_dirs=[desktop, start], desktop=desktop, create_desktop_shortcut=True
+        )
+        created_lower = {Path(p).name.lower() for p in res3["created"]}
+        check("patcher creates desktop shortcut when missing", "codex.lnk" in created_lower, str(res3))
+        tgt3, args3, _, _ = read_lnk(desktop / "Codex.lnk")
+        check("created shortcut points to launcher", Path(tgt3).resolve() == launcher.resolve() and args3 == "--launch", f"{tgt3}|{args3}")
+
+        (desktop / "Codex.lnk").unlink()
+        res4 = patcher.patch_shortcuts([str(exe)], str(launcher), search_dirs=[start], desktop=desktop, create_desktop_shortcut=False)
+        check("patcher no desktop create flag respected", not res4["created"] and not (desktop / "Codex.lnk").exists(), str(res4))
+
+        patcher.install_self_copy = lambda dry_run=False: launcher
+        patcher.find_codex_apps = lambda include_shortcuts=False: [app_root]
+        patcher.patch_shortcuts = lambda exes, lnch, **kw: {"changed": [], "created": [], "errors": [], "targets": []}
+        patcher.patch_run_entries = lambda apps, lnch, dry_run=False: []
+        patcher.ensure_switcher_autostart = lambda dry_run=False: ""
+        patcher._save_saved_roots = lambda apps, dry_run=False: None
+        result = patcher.run_patcher()
+        check(
+            "patcher run orchestrates and reports ok",
+            result.get("ok") is True and result.get("launcher") == str(launcher) and result.get("apps") == [str(app_root)],
+            str(result),
+        )
+    finally:
+        patcher.find_codex_apps = saved_find
+        patcher.discover_shortcut_targets = saved_shortcut_targets
+        patcher.running_app_roots = saved_running
+        patcher._load_saved_roots = saved_saved
+        patcher.install_self_copy = saved_install
+        patcher.patch_shortcuts = saved_patch_shortcuts
+        patcher.patch_run_entries = saved_run_entries
+        patcher.ensure_switcher_autostart = saved_autostart
+        patcher._save_saved_roots = saved_save_roots
+        for k, v in old_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def main() -> int:
     # Keep the real manager log clean: silence log() in app modules while self-testing.
     import app.common as _common
@@ -967,6 +1376,9 @@ def main() -> int:
         test_tray_and_port,
         test_gui_state,
         test_project_paths,
+        test_codex_discovery,
+        test_codex_launch_and_guard,
+        test_patcher,
     ]
     try:
         for t in tests:

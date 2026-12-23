@@ -109,8 +109,7 @@ class GuiApi:
         return {"ok": True}
 
     def open_codex(self) -> dict[str, Any]:
-        threading.Thread(target=self._mgr.open_codex, daemon=True, name="gui-open-codex").start()
-        return {"ok": True}
+        return self._mgr.open_codex()
 
     def reset_pill(self) -> dict[str, Any]:
         if self._mgr.cdp is None:
