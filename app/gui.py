@@ -126,6 +126,10 @@ class GuiApi:
         self._mgr.set_auto_switch(bool(value))
         return {"ok": True}
 
+    def set_auto_continue(self, value: bool) -> dict[str, Any]:
+        self._mgr.set_auto_continue(bool(value))
+        return {"ok": True}
+
     def set_show_pill(self, value: bool) -> dict[str, Any]:
         self._mgr.set_show_pill(bool(value))
         return {"ok": True}

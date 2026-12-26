@@ -51,6 +51,8 @@ class ProfileStore:
             "version": 1,
             "active_id": None,
             "auto_switch": True,
+            "auto_continue": True,
+            "continue_text": "Продолжай",
             "launch_app_on_start": True,
             "show_pill": True,
             "debug_port": 0,

@@ -11,6 +11,7 @@ import msvcrt
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -43,6 +44,7 @@ from .common import (
     APP_VERSION,
     AUTH_PATH,
     BACKUP_DIR,
+    CODEX_HOME,
     DATA_DIR,
     DEBUG_PORT,
     INSTANCE_LOCK,
@@ -82,7 +84,114 @@ from .upstream import (
 UI_JS_PATH = APP_DIR / "switcher_ui.js"
 SHOW_WINDOW_FLAG = DATA_DIR / "show_window.flag"
 RUNTIME_FILE = DATA_DIR / "runtime.json"
+ACTIVE_TURNS_DB = CODEX_HOME / "sqlite" / "codex.db"
 MAX_RELAUNCH_ATTEMPTS = 2
+
+# ---- auto-continue page scripts (run in the Codex renderer via CDP) -----------------
+# Sidebar rows carry data-app-action-sidebar-thread-id="local:<uuid>"; the selected
+# (open) row also carries data-app-action-sidebar-thread-selected="true".
+# The composer is [data-codex-composer="true"]; its root is the closest
+# [data-composer-layout][data-composer-overflow] and the last button in it is Send
+# ("Отправить" once text is inserted, "Остановить" while a turn is streaming).
+_JS_CAPTURE_SELECTED = r"""
+(function(){
+  try {
+    var norm = function(s){ s = String(s || ''); var i = s.lastIndexOf(':'); return i >= 0 ? s.slice(i + 1) : s; };
+    var rows = Array.prototype.slice.call(document.querySelectorAll('[data-app-action-sidebar-thread-id]'));
+    var sel = rows.find(function(r){ return r.getAttribute('data-app-action-sidebar-thread-selected') === 'true' || r.getAttribute('aria-current') === 'page'; });
+    return JSON.stringify({ selected: sel ? norm(sel.getAttribute('data-app-action-sidebar-thread-id')) : null, rows: rows.length });
+  } catch (e) { return JSON.stringify({ selected: null, error: String(e) }); }
+})()
+"""
+
+_JS_UI_PROBE = r"""
+(function(){
+  try {
+    var norm = function(s){ s = String(s || ''); var i = s.lastIndexOf(':'); return i >= 0 ? s.slice(i + 1) : s; };
+    var rows = Array.prototype.slice.call(document.querySelectorAll('[data-app-action-sidebar-thread-id]'));
+    var ids = rows.map(function(r){ return norm(r.getAttribute('data-app-action-sidebar-thread-id')); });
+    var sel = rows.find(function(r){ return r.getAttribute('data-app-action-sidebar-thread-selected') === 'true' || r.getAttribute('aria-current') === 'page'; });
+    var pms = Array.prototype.slice.call(document.querySelectorAll('[data-codex-composer="true"]'));
+    var pm = pms.find(function(p){ var r = p.getBoundingClientRect(); return r.width > 0 && r.height > 0; }) || null;
+    var root = pm ? pm.closest('[data-composer-layout][data-composer-overflow]') : null;
+    var btns = root ? Array.prototype.slice.call(root.querySelectorAll('button')) : [];
+    var btn = btns.length ? btns[btns.length - 1] : null;
+    var pmText = pm ? String(pm.innerText || pm.textContent || '').trim() : '';
+    return JSON.stringify({
+      rows: rows.length,
+      row_ids: ids,
+      selected: sel ? norm(sel.getAttribute('data-app-action-sidebar-thread-id')) : null,
+      composer: !!pm,
+      composer_text: pmText.slice(0, 80),
+      button: btn ? (btn.getAttribute('aria-label') || '') : '',
+      button_disabled: btn ? (btn.getAttribute('aria-disabled') === 'true' || btn.disabled === true) : true
+    });
+  } catch (e) { return JSON.stringify({ error: String(e) }); }
+})()
+"""
+
+_JS_CLICK_ROW = r"""
+(function(){
+  try {
+    var TARGET = __TARGET__;
+    var norm = function(s){ s = String(s || ''); var i = s.lastIndexOf(':'); return i >= 0 ? s.slice(i + 1) : s; };
+    var rows = Array.prototype.slice.call(document.querySelectorAll('[data-app-action-sidebar-thread-id]'));
+    var row = rows.find(function(r){ return norm(r.getAttribute('data-app-action-sidebar-thread-id')) === TARGET; });
+    if (!row) return JSON.stringify({ ok: false, state: 'row_missing' });
+    row.click();
+    return JSON.stringify({ ok: true });
+  } catch (e) { return JSON.stringify({ ok: false, state: 'js_error', error: String(e) }); }
+})()
+"""
+
+_JS_SEND_CONTINUE = r"""
+(async function(){
+  try {
+    var TARGET = __TARGET__, TEXT = __TEXT__;
+    var wait = function(ms){ return new Promise(function(r){ setTimeout(r, ms); }); };
+    var norm = function(s){ s = String(s || ''); var i = s.lastIndexOf(':'); return i >= 0 ? s.slice(i + 1) : s; };
+    var rows = Array.prototype.slice.call(document.querySelectorAll('[data-app-action-sidebar-thread-id]'));
+    var sel = rows.find(function(r){ return r.getAttribute('data-app-action-sidebar-thread-selected') === 'true' || r.getAttribute('aria-current') === 'page'; });
+    var selId = sel ? norm(sel.getAttribute('data-app-action-sidebar-thread-id')) : null;
+    if (selId !== TARGET) return JSON.stringify({ ok: false, state: 'not_selected', selected: selId });
+    var visiblePm = function(){
+      var pms = Array.prototype.slice.call(document.querySelectorAll('[data-codex-composer="true"]'));
+      return pms.find(function(p){ var r = p.getBoundingClientRect(); return r.width > 0 && r.height > 0; }) || null;
+    };
+    var pm = visiblePm();
+    if (!pm) return JSON.stringify({ ok: false, state: 'no_composer' });
+    var root = pm.closest('[data-composer-layout][data-composer-overflow]');
+    var btns = root ? Array.prototype.slice.call(root.querySelectorAll('button')) : [];
+    var btn = btns.length ? btns[btns.length - 1] : null;
+    if (!btn) return JSON.stringify({ ok: false, state: 'no_send_button' });
+    var cur = String(pm.innerText || pm.textContent || '').trim();
+    if (cur) return JSON.stringify({ ok: false, state: 'composer_busy', text: cur.slice(0, 60) });
+    var label = btn.getAttribute('aria-label') || '';
+    if (label === 'Остановить' || label.toLowerCase() === 'stop') return JSON.stringify({ ok: false, state: 'streaming', label: label });
+    pm.focus();
+    var inserted = false;
+    try { inserted = document.execCommand('insertText', false, TEXT); } catch (e) {}
+    await wait(180);
+    var textNow = String(pm.innerText || pm.textContent || '').trim();
+    if (!textNow || textNow.indexOf(TEXT) < 0) return JSON.stringify({ ok: false, state: 'insert_failed', inserted: inserted, text: textNow.slice(0, 60) });
+    btns = root ? Array.prototype.slice.call(root.querySelectorAll('button')) : btns;
+    btn = btns.length ? btns[btns.length - 1] : btn;
+    label = btn ? (btn.getAttribute('aria-label') || '') : '';
+    var disabled = !btn || btn.getAttribute('aria-disabled') === 'true' || btn.disabled === true;
+    var low = label.toLowerCase();
+    if (disabled || label === 'Остановить' || low === 'stop' || label === 'Возобновить' || low === 'resume') {
+      return JSON.stringify({ ok: false, state: 'send_disabled', label: label, disabled: disabled });
+    }
+    btn.click();
+    await wait(350);
+    var pm2 = visiblePm();
+    var left = pm2 ? String(pm2.innerText || pm2.textContent || '').trim() : '';
+    return JSON.stringify({ ok: true, state: 'clicked', cleared: !left, after: left.slice(0, 60) });
+  } catch (e) { return JSON.stringify({ ok: false, state: 'js_error', error: String(e) }); }
+})()
+"""
+
+_STOP_BUTTON_LABELS = ("остановить", "stop")
 
 
 def _plan_label(plan: str) -> str:
@@ -316,6 +425,7 @@ class Manager:
         self.notice_lock = threading.RLock()
         self.notice_seq = 0
         self.op_lock = threading.Lock()
+        self.cdp_lock = threading.RLock()
         self.login: ChatGptLogin | None = None
         self.login_cancel_event: threading.Event | None = None
         self.inapp: InAppLogin | None = None
@@ -343,6 +453,8 @@ class Manager:
 
         self.switch_finish: tuple[str, float] | None = None
         self.pending_switch_notice: dict[str, Any] | None = None
+        self.continue_targets: list[str] = []
+        self.continue_job: dict[str, Any] | None = None
         self.auto_marker: Any = None
         self.last_no_candidate_notice = 0.0
         self.stop_event = threading.Event()
@@ -821,6 +933,7 @@ class Manager:
         return {
             "active_id": active_id,
             "auto_switch": self.store.auto_switch,
+            "auto_continue": self._auto_continue_enabled(),
             "profiles": entries,
             "best_id": best_id,
             "busy": self._get_busy(),
@@ -876,6 +989,8 @@ class Manager:
             self.store.set_auto_switch(val)
             log(f"auto-switch -> {val}")
             self.ui_check_next = 0.0
+        elif typ == "toggle_auto_continue":
+            self.set_auto_continue(bool(action.get("value")))
         elif typ == "refresh":
             if self.usage:
                 self.usage.force_all_now()
@@ -990,6 +1105,7 @@ class Manager:
             self._set_busy(
                 {
                     "kind": "switch",
+                    "reason": reason,
                     "text": f"Переключаю на {email}…",
                     "started": time.time(),
                     "deadline": time.time() + 45.0,
@@ -997,6 +1113,8 @@ class Manager:
             )
             self.switch_finish = None
             self.pending_switch_notice = None
+            self.continue_targets = []
+            self.continue_job = None
             self.ui_check_next = 0.0
             log(f"switch requested -> {email} ({pid}) reason={reason}")
             th = threading.Thread(target=self._do_switch, args=(pid, reason), daemon=True, name="switch-worker")
@@ -1046,6 +1164,9 @@ class Manager:
             old_auth_disk = read_auth_file(AUTH_PATH)
             self._backup_auth(old_auth_disk)
             want_account = str((auth.get("tokens") or {}).get("account_id") or auth_identity(auth).get("account_id") or "")
+
+            # Snapshot open / in-progress chats while the old account's DOM and DB are intact.
+            self._capture_continue_targets()
 
             # ---- hot swap: write auth.json, then restart only the app-server child (respawns in ~0.1 s)
             atomic_write_text(AUTH_PATH, self._auth_file_for_write(auth))
@@ -1102,9 +1223,12 @@ class Manager:
                 self._clear_busy()
                 self.switch_finish = None
                 self.pending_switch_notice = None
+                self.continue_targets = []
                 self._push_notice(f"Аккаунт переключён: {email} (Codex не трогаю — пауза)", "good")
                 log(f"switch(paused) wrote auth -> {email}; Codex not launched")
                 return
+            if not self.continue_targets:
+                self._capture_continue_targets()
             stop_app(graceful_wait=1.2)
             self._drop_cdp()
             self.grace_until = time.time() + 25.0
@@ -1134,6 +1258,7 @@ class Manager:
                 pass
             self.switch_finish = None
             self.pending_switch_notice = None
+            self.continue_targets = []
             self._clear_busy()
             self._push_notice("Не удалось переключить аккаунт: " + (_short_error(e2) if isinstance(e2, Exception) else "ошибка"), "error")
         finally:
@@ -1157,11 +1282,13 @@ class Manager:
                 self._push_notice(notice["text"], notice.get("level", "good"))
                 self.ui_check_next = 0.0
                 log("switch finished; UI resumed")
+                self._start_auto_continue(str(b.get("reason") or "manual"))
                 return
         deadline = float(b.get("deadline") or 0)
         if deadline and t > deadline:
             self.switch_finish = None
             self.pending_switch_notice = None
+            self.continue_targets = []
             self._clear_busy()
             self._push_notice("Переключение заняло слишком много времени — проверьте окно Codex", "error")
             log("switch timed out")
@@ -1435,6 +1562,395 @@ class Manager:
         )
         self.request_switch(best["id"], "auto")
 
+    # ------------------------------------------------------------------ auto-continue
+    def _auto_continue_enabled(self) -> bool:
+        try:
+            return bool(self.store.get_setting("auto_continue", True))
+        except Exception:
+            return True
+
+    @staticmethod
+    def _norm_thread_id(raw: Any) -> str:
+        s = str(raw or "").strip()
+        if ":" in s:
+            s = s.rsplit(":", 1)[-1]
+        return s
+
+    def _active_turn_threads(self) -> list[str]:
+        """Thread ids with a turn in flight per Codex's active_chat_turns table."""
+        out: list[str] = []
+        path = ACTIVE_TURNS_DB
+        if not path.exists():
+            return out
+        try:
+            con = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.5)
+            try:
+                rows = con.execute(
+                    "SELECT thread_id FROM active_chat_turns ORDER BY observed_at_ms DESC"
+                ).fetchall()
+            finally:
+                con.close()
+            for row in rows:
+                tid = self._norm_thread_id(row[0] if row else "")
+                if tid and tid not in out:
+                    out.append(tid)
+        except Exception as e:
+            log(f"auto-continue: could not read active_chat_turns: {e}")
+        return out
+
+    def _locked_eval(self, cdp: CDP, expr: str, timeout: float = 5.0, await_promise: bool = False) -> Any:
+        lock = getattr(self, "cdp_lock", None)
+        if lock is not None:
+            lock.acquire()
+        try:
+            return cdp.evaluate(expr, await_promise=await_promise, timeout=timeout)
+        finally:
+            if lock is not None:
+                lock.release()
+
+    def _cdp_eval_json(
+        self, cdp: CDP, expr: str, timeout: float = 3.0, await_promise: bool = False
+    ) -> dict[str, Any] | None:
+        try:
+            raw = self._locked_eval(cdp, expr, timeout=timeout, await_promise=await_promise)
+        except Exception as e:
+            log(f"auto-continue: page evaluate failed: {type(e).__name__}: {str(e)[:140]}")
+            return None
+        if isinstance(raw, dict):
+            return raw
+        if not isinstance(raw, str):
+            return None
+        try:
+            data = json.loads(raw)
+        except Exception:
+            return None
+        return data if isinstance(data, dict) else None
+
+    def _capture_continue_targets(self) -> list[str]:
+        """Snapshot the open chat + any chats with a running turn before the app-server dies."""
+        targets: list[str] = []
+        cdp = self.cdp
+        if cdp is not None:
+            info = self._cdp_eval_json(cdp, _JS_CAPTURE_SELECTED, timeout=2.5)
+            sel = self._norm_thread_id((info or {}).get("selected"))
+            if sel:
+                targets.append(sel)
+        for tid in self._active_turn_threads():
+            if tid not in targets:
+                targets.append(tid)
+        self.continue_targets = targets
+        log(f"auto-continue: captured targets={targets}")
+        return targets
+
+    def _start_auto_continue(self, reason: str = "manual") -> None:
+        targets = list(getattr(self, "continue_targets", None) or [])
+        self.continue_targets = []
+        self.continue_job = None
+        if not self._auto_continue_enabled():
+            log(f"auto-continue: disabled; skip ({reason})")
+            return
+        if getattr(self, "paused", False):
+            log("auto-continue: paused; skip")
+            return
+        try:
+            text = str(self.store.get_setting("continue_text", "Продолжай") or "").strip() or "Продолжай"
+        except Exception:
+            text = "Продолжай"
+        t = time.time()
+        self.continue_job = {
+            "reason": reason,
+            "targets": targets,
+            "queue": [],
+            "phase": "wait",
+            "current": None,
+            "text": text,
+            "started": t,
+            "deadline": t + 75.0,
+            "ready_deadline": t + 25.0,
+            "next_at": 0.0,
+            "ready_since": 0.0,
+            "select_started": 0.0,
+            "clicked_at": 0.0,
+            "missing_since": 0.0,
+            "sent_at": 0.0,
+            "send_attempts": 0,
+            "sent": [],
+            "skipped": [],
+            "failed": [],
+        }
+        log(f"auto-continue: scheduled reason={reason} text={text!r} targets={targets}")
+
+    def _finish_auto_continue(self, reason: str = "done") -> None:
+        job = self.continue_job
+        self.continue_job = None
+        if not job:
+            return
+        sent = list(job.get("sent") or [])
+        skipped = list(job.get("skipped") or [])
+        failed = list(job.get("failed") or [])
+        text = str(job.get("text") or "Продолжай")
+        log(
+            f"auto-continue: finished ({reason}) sent={len(sent)} skipped={len(skipped)} "
+            f"failed={len(failed)}"
+        )
+        if reason == "paused":
+            return
+        if sent:
+            n = len(sent)
+            if n == 1:
+                body = f"«{text}» отправлено в активный чат"
+            else:
+                mod10, mod100 = n % 10, n % 100
+                if mod10 == 1 and mod100 != 11:
+                    word = "чат"
+                elif 2 <= mod10 <= 4 and not (12 <= mod100 <= 14):
+                    word = "чата"
+                else:
+                    word = "чатов"
+                body = f"«{text}» отправлено в {n} {word}"
+            if failed:
+                self._push_notice(body + f" (не все: {len(failed)})", "warn")
+            else:
+                self._push_notice(body, "good")
+        elif failed:
+            err = str((failed[-1] or {}).get("error") or "ошибка")
+            self._push_notice(f"Авто-«{text}»: не удалось отправить — {err}", "warn")
+
+    @staticmethod
+    def _continue_pop_current(job: dict[str, Any]) -> str:
+        queue = job.setdefault("queue", [])
+        tid = str(job.get("current") or "")
+        if tid and tid in queue:
+            if queue[0] == tid:
+                queue.pop(0)
+            else:
+                queue.remove(tid)
+        job["current"] = None
+        job["select_started"] = 0.0
+        job["clicked_at"] = 0.0
+        job["missing_since"] = 0.0
+        job["send_attempts"] = 0
+        job["phase"] = "select"
+        return tid
+
+    def _step_auto_continue(self, t: float) -> None:
+        job = self.continue_job
+        if job is None:
+            return
+        if getattr(self, "paused", False):
+            self._finish_auto_continue("paused")
+            return
+        if t > float(job.get("deadline") or 0.0):
+            if job.get("current") or job.get("queue"):
+                tid = str(job.get("current") or "")
+                job.setdefault("failed", []).append({"id": tid, "error": "таймаут"})
+            self._finish_auto_continue("timeout")
+            return
+        if t < float(job.get("next_at") or 0.0):
+            return
+        cdp = self.cdp
+        if cdp is None:
+            job["next_at"] = t + 0.25
+            return
+        phase = str(job.get("phase") or "wait")
+
+        if phase == "wait":
+            info = self._cdp_eval_json(cdp, _JS_UI_PROBE, timeout=3.0)
+            if info is None or info.get("error"):
+                if t > float(job.get("ready_deadline") or 0.0):
+                    job.setdefault("failed", []).append({"id": "", "error": "UI недоступен"})
+                    self._finish_auto_continue("bad-ui")
+                    return
+                job["next_at"] = t + 0.25
+                return
+            if not info.get("rows") or not info.get("composer"):
+                job["ready_since"] = 0.0
+                if t > float(job.get("ready_deadline") or 0.0):
+                    job.setdefault("failed", []).append({"id": "", "error": "окно Codex не готово"})
+                    self._finish_auto_continue("not-ready")
+                    return
+                job["next_at"] = t + 0.25
+                return
+            # Hot swap tears the renderer DOM down shortly after the app-server dies and
+            # repopulates it seconds later; wait for the UI to stay ready before sending.
+            ready_since = float(job.get("ready_since") or 0.0)
+            if not ready_since:
+                job["ready_since"] = t
+                job["next_at"] = t + 0.3
+                return
+            if t - ready_since < 1.2:
+                job["next_at"] = t + 0.3
+                return
+            rows_now = set(str(x) for x in (info.get("row_ids") or []))
+            queue: list[str] = []
+            selected_now = self._norm_thread_id(info.get("selected"))
+            if selected_now:
+                queue.append(selected_now)
+            for raw in list(job.get("targets") or []):
+                nt = self._norm_thread_id(raw)
+                if nt and nt not in queue:
+                    queue.append(nt)
+            for tid in [q for q in queue if q not in rows_now]:
+                job.setdefault("skipped", []).append({"id": tid, "error": "нет в списке чатов"})
+                log(f"auto-continue: skip {tid} (not in sidebar)")
+            queue = [q for q in queue if q in rows_now]
+            job["queue"] = queue
+            if not queue:
+                log("auto-continue: no active chat found")
+                self._finish_auto_continue("no-targets")
+                return
+            log(f"auto-continue: UI ready; queue={queue}")
+            job["phase"] = "select"
+            job["next_at"] = 0.0
+            return
+
+        if phase == "select":
+            queue = job.setdefault("queue", [])
+            if not queue:
+                self._finish_auto_continue("done")
+                return
+            tid = str(queue[0])
+            info = self._cdp_eval_json(cdp, _JS_UI_PROBE, timeout=3.0)
+            if info is None or info.get("error"):
+                job["next_at"] = t + 0.3
+                return
+            rows_now = set(str(x) for x in (info.get("row_ids") or []))
+            if tid not in rows_now:
+                # The sidebar can briefly empty during hot-swap recovery: wait for the row
+                # to come back before declaring it gone.
+                missing_since = float(job.get("missing_since") or 0.0)
+                if not missing_since or job.get("current") != tid:
+                    job["current"] = tid
+                    job["select_started"] = 0.0
+                    job["clicked_at"] = 0.0
+                    job["missing_since"] = t
+                    job["next_at"] = t + 0.3
+                    return
+                if t - missing_since < 6.0:
+                    job["next_at"] = t + 0.3
+                    return
+                queue.pop(0)
+                job.setdefault("skipped", []).append({"id": tid, "error": "нет в списке чатов"})
+                job["current"] = None
+                job["missing_since"] = 0.0
+                job["select_started"] = 0.0
+                job["clicked_at"] = 0.0
+                job["next_at"] = 0.0
+                log(f"auto-continue: skip {tid} (row gone)")
+                return
+            job["missing_since"] = 0.0
+            if info.get("selected") == tid and info.get("composer"):
+                job["current"] = tid
+                job["phase"] = "send"
+                job["next_at"] = 0.0
+                return
+            if job.get("current") != tid:
+                job["current"] = tid
+                job["select_started"] = t
+                job["clicked_at"] = 0.0
+                job["send_attempts"] = 0
+            if t - float(job.get("select_started") or t) > 8.0:
+                self._continue_pop_current(job)
+                job.setdefault("failed", []).append({"id": tid, "error": "чат не открылся"})
+                job["next_at"] = 0.0
+                log(f"auto-continue: failed to open {tid}")
+                return
+            if info.get("selected") != tid:
+                if t - float(job.get("clicked_at") or 0.0) >= 2.5:
+                    expr = _JS_CLICK_ROW.replace("__TARGET__", json_for_js(tid))
+                    res = self._cdp_eval_json(cdp, expr, timeout=3.0)
+                    job["clicked_at"] = t
+                    log(f"auto-continue: select {tid} -> {res}")
+                job["next_at"] = t + 0.25
+                return
+            # Selected, but the composer has not rendered yet.
+            job["next_at"] = t + 0.25
+            return
+
+        if phase == "send":
+            tid = str(job.get("current") or "")
+            if not tid:
+                job["phase"] = "select"
+                job["next_at"] = 0.0
+                return
+            expr = _JS_SEND_CONTINUE.replace("__TARGET__", json_for_js(tid)).replace(
+                "__TEXT__", json_for_js(str(job.get("text") or "Продолжай"))
+            )
+            res = self._cdp_eval_json(cdp, expr, timeout=8.0, await_promise=True)
+            if res is None:
+                job["send_attempts"] = int(job.get("send_attempts") or 0) + 1
+                if job["send_attempts"] >= 3:
+                    self._continue_pop_current(job)
+                    job.setdefault("failed", []).append({"id": tid, "error": "нет ответа от окна"})
+                    job["next_at"] = 0.0
+                else:
+                    job["next_at"] = t + 0.35
+                return
+            if res.get("ok"):
+                job["phase"] = "verify"
+                job["sent_at"] = t
+                job["next_at"] = t + 0.35
+                log(f"auto-continue: clicked send in {tid} (cleared={res.get('cleared')})")
+                return
+            state = str(res.get("state") or "")
+            if state == "streaming":
+                self._continue_pop_current(job)
+                job.setdefault("skipped", []).append({"id": tid, "error": "уже выполняется"})
+                job["next_at"] = 0.0
+                log(f"auto-continue: skip {tid} (turn already running)")
+                return
+            if state in ("not_selected", "no_composer", "no_send_button"):
+                job["phase"] = "select"
+                job["select_started"] = t
+                job["clicked_at"] = 0.0
+                job["next_at"] = t + 0.2
+                return
+            if state == "composer_busy":
+                self._continue_pop_current(job)
+                job.setdefault("skipped", []).append({"id": tid, "error": "в поле ввода уже есть текст"})
+                job["next_at"] = 0.0
+                log(f"auto-continue: skip {tid} (composer not empty)")
+                return
+            job["send_attempts"] = int(job.get("send_attempts") or 0) + 1
+            log(f"auto-continue: send in {tid} failed: {res}")
+            if job["send_attempts"] >= 2:
+                self._continue_pop_current(job)
+                job.setdefault("failed", []).append(
+                    {"id": tid, "error": str(res.get("label") or state or "ошибка")}
+                )
+                job["next_at"] = 0.0
+            else:
+                job["next_at"] = t + 0.35
+            return
+
+        if phase == "verify":
+            tid = str(job.get("current") or "")
+            info = self._cdp_eval_json(cdp, _JS_UI_PROBE, timeout=3.0)
+            sent_at = float(job.get("sent_at") or t)
+            if info is not None and not info.get("error"):
+                button = str(info.get("button") or "").strip().lower()
+                composer_present = bool(info.get("composer"))
+                cleared = composer_present and not str(info.get("composer_text") or "").strip()
+                same = info.get("selected") == tid
+                if same and (cleared or button in _STOP_BUTTON_LABELS):
+                    self._continue_pop_current(job)
+                    job.setdefault("sent", []).append(tid)
+                    job["next_at"] = t + 0.25
+                    log(f"auto-continue: sent to {tid}")
+                    return
+            if t - sent_at > 3.0:
+                self._continue_pop_current(job)
+                job.setdefault("failed", []).append({"id": tid, "error": "сообщение не отправилось"})
+                job["next_at"] = t + 0.25
+                log(f"auto-continue: verification failed for {tid}")
+                return
+            job["next_at"] = t + 0.3
+            return
+
+        # Unknown phase -> restart planning.
+        job["phase"] = "wait"
+        job["next_at"] = 0.0
+
     # ------------------------------------------------------------------ tray / panel controls
     def _eval_ui(self, expr: str) -> None:
         cdp = self.cdp
@@ -1442,7 +1958,7 @@ class Manager:
             self._push_notice("Окно Codex не подключено", "warn")
             return
         try:
-            cdp.evaluate(expr, timeout=5)
+            self._locked_eval(cdp, expr, timeout=5)
         except Exception as e:
             log(f"ui eval failed: {e}")
 
@@ -1469,7 +1985,7 @@ class Manager:
         if value:
             if self.cdp is not None:
                 try:
-                    self.cdp.evaluate("window.__codexSwitcherDestroy && window.__codexSwitcherDestroy()", timeout=3)
+                    self._locked_eval(self.cdp, "window.__codexSwitcherDestroy && window.__codexSwitcherDestroy()", timeout=3)
                 except Exception:
                     pass
             self._drop_cdp()
@@ -1493,6 +2009,18 @@ class Manager:
         self.ui_check_next = 0.0
         self._push_state(force=True)
 
+    def set_auto_continue(self, value: bool) -> None:
+        value = bool(value)
+        try:
+            self.store.update_settings(auto_continue=value)
+        except Exception as e:
+            log(f"auto_continue: could not save setting: {e}")
+        log(f"auto_continue -> {value}")
+        if not value:
+            self.continue_job = None
+        self.ui_check_next = 0.0
+        self._push_state(force=True)
+
     def set_show_pill(self, value: bool) -> None:
         value = bool(value)
         try:
@@ -1503,7 +2031,7 @@ class Manager:
         if not value:
             if self.cdp is not None:
                 try:
-                    self.cdp.evaluate("window.__codexSwitcherDestroy && window.__codexSwitcherDestroy()", timeout=5)
+                    self._locked_eval(self.cdp, "window.__codexSwitcherDestroy && window.__codexSwitcherDestroy()", timeout=5)
                 except Exception as e:
                     log(f"show_pill: destroy failed: {e}")
         else:
@@ -1715,6 +2243,7 @@ class Manager:
         state["paused"] = bool(getattr(self, "paused", False))
         state["settings"] = {
             "show_pill": self._show_pill_enabled(),
+            "auto_continue": self._auto_continue_enabled(),
             "launch_app_on_start": bool(self.store.get_setting("launch_app_on_start", True)),
             "upstream_proxy": str(self.store.get_setting("upstream_proxy", "") or ""),
             "paused": bool(getattr(self, "paused", False)),
@@ -1820,31 +2349,44 @@ class Manager:
                 self.show_window()
         except Exception:
             pass
-        if self.cdp is not None:
-            try:
-                events = self.cdp.drain()
-                if events:
-                    self._process_events(events)
+        lock = getattr(self, "cdp_lock", None)
+        if lock is None:
+            lock = threading.RLock()
+            self.cdp_lock = lock
+        with lock:
+            if self.cdp is not None:
+                try:
+                    events = self.cdp.drain()
+                    if events:
+                        self._process_events(events)
+                    self._maybe_finish_switch(t)
+                    try:
+                        self._step_auto_continue(t)
+                    except Exception:
+                        log("auto-continue error: " + traceback.format_exc()[:600])
+                    if t >= self.ui_check_next:
+                        self._ensure_ui_and_push(t)
+                        self.ui_check_next = t + 0.6
+                except Exception as e:
+                    log(f"CDP connection lost: {type(e).__name__}: {str(e)[:120]}")
+                    self._drop_cdp()
+            else:
                 self._maybe_finish_switch(t)
-                if t >= self.ui_check_next:
-                    self._ensure_ui_and_push(t)
-                    self.ui_check_next = t + 0.6
-            except Exception as e:
-                log(f"CDP connection lost: {type(e).__name__}: {str(e)[:120]}")
-                self._drop_cdp()
-        else:
-            self._maybe_finish_switch(t)
-            if self.busy is not None and self.busy.get("kind") == "switch":
-                # During a switch wait for the page; never relaunch on our own here.
-                target = pick_page(cdp_targets(self.port, timeout=0.25))
-                if target:
-                    self._try_attach(target)
-            elif not getattr(self, "paused", False):
-                target = pick_page(cdp_targets(self.port, timeout=0.25))
-                if target:
-                    self._try_attach(target)
-                else:
-                    self._manage_app_processes(t)
+                try:
+                    self._step_auto_continue(t)
+                except Exception:
+                    log("auto-continue error: " + traceback.format_exc()[:600])
+                if self.busy is not None and self.busy.get("kind") == "switch":
+                    # During a switch wait for the page; never relaunch on our own here.
+                    target = pick_page(cdp_targets(self.port, timeout=0.25))
+                    if target:
+                        self._try_attach(target)
+                elif not getattr(self, "paused", False):
+                    target = pick_page(cdp_targets(self.port, timeout=0.25))
+                    if target:
+                        self._try_attach(target)
+                    else:
+                        self._manage_app_processes(t)
         if t >= self.next_sync:
             try:
                 self.sync_active_auth()

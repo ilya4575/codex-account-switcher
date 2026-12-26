@@ -326,6 +326,13 @@
     </div>
     <div class="srow">
       <div class="srow-text">
+        <div class="srow-title">Авто-«Продолжай» после переключения</div>
+        <div class="srow-hint">После смены аккаунта активные чаты сами получат «Продолжай»</div>
+      </div>
+      <input type="checkbox" class="switch" id="swAutoContinue">
+    </div>
+    <div class="srow">
+      <div class="srow-text">
         <div class="srow-title">Плашка в Codex</div>
         <div class="srow-hint">Плавающая плашка с аккаунтами внутри окна Codex</div>
       </div>
@@ -584,6 +591,7 @@
     var s = state.settings || {};
     var c = state.connection || {};
     $('swAuto').checked = !!state.auto_switch;
+    $('swAutoContinue').checked = s.auto_continue !== false;
     var pausedNow = !!(s.paused);
     var bp = $('btnPause');
     bp.textContent = pausedNow ? 'Продолжить' : 'Пауза';
@@ -756,6 +764,7 @@
     });
 
     $('swAuto').addEventListener('change', function (e) { act('set_auto', e.target.checked); });
+    $('swAutoContinue').addEventListener('change', function (e) { act('set_auto_continue', e.target.checked); });
     $('swPill').addEventListener('change', function (e) { act('set_show_pill', e.target.checked); });
     $('swStartup').addEventListener('change', function (e) {
       call('set_startup', e.target.checked).then(function (res) {

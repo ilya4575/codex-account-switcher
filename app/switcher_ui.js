@@ -116,6 +116,7 @@
   .auto-label { flex: 1; min-width: 0; }
   .auto-title { font-size: 12.5px; font-weight: 650; color: #1e293b; }
   .auto-sub { font-size: 10.5px; color: #64748b; margin-top: 1px; }
+  .auto-row + .auto-row { margin-top: 6px; }
   .switch { width: 36px; height: 21px; border-radius: 999px; background: #cbd5e1; position: relative; flex: none; transition: background .16s ease; }
   .switch::after { content: ''; position: absolute; top: 2px; left: 2px; width: 17px; height: 17px; border-radius: 50%; background: #fff; box-shadow: 0 1px 3px rgba(15,23,42,.25); transition: transform .16s ease; }
   .switch.on { background: #2f7df6; }
@@ -390,11 +391,17 @@
 
   function renderControls() {
     var on = state && state.auto_switch;
+    var cont = state && state.auto_continue;
     refs.controls.innerHTML =
       '<div class="auto-row">' +
         '<div class="auto-label"><div class="auto-title">Авто-переключение при лимите</div>' +
         '<div class="auto-sub">' + (on ? 'При исчерпании лимита активный аккаунт сменится на самый свободный' : 'Выключено — аккаунты переключаются только вручную') + '</div></div>' +
         '<button class="switch' + (on ? ' on' : '') + '" data-action="toggle_auto" role="switch" aria-checked="' + (on ? 'true' : 'false') + '" aria-label="Авто-переключение"></button>' +
+      '</div>' +
+      '<div class="auto-row">' +
+        '<div class="auto-label"><div class="auto-title">Авто-«Продолжай» после переключения</div>' +
+        '<div class="auto-sub">' + (cont ? 'После смены аккаунта активные чаты сами получат «Продолжай»' : 'Выключено — после смены аккаунта чаты не продолжаются сами') + '</div></div>' +
+        '<button class="switch' + (cont ? ' on' : '') + '" data-action="toggle_auto_continue" role="switch" aria-checked="' + (cont ? 'true' : 'false') + '" aria-label="Авто-Продолжай после переключения"></button>' +
       '</div>';
   }
 
@@ -665,6 +672,12 @@
       send({ type: 'toggle_auto', value: val });
       renderPanel();
       renderPill();
+    } else if (action === 'toggle_auto_continue') {
+      if (!state) return;
+      var cval = !state.auto_continue;
+      state.auto_continue = cval;
+      send({ type: 'toggle_auto_continue', value: cval });
+      renderPanel();
     } else if (action === 'refresh') {
       refreshSpinUntil = Date.now() + 1500;
       send({ type: 'refresh' });

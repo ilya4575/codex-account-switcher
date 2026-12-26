@@ -8,6 +8,8 @@ from __future__ import annotations
 import base64
 import json
 import os
+import re
+import sqlite3
 import sys
 import tempfile
 import threading
@@ -223,6 +225,16 @@ def test_store() -> None:
         st.set_auto_switch(False)
         check("auto_switch off persists", st.auto_switch is False)
         st.set_auto_switch(True)
+        check(
+            "auto_continue default on",
+            st.get_setting("auto_continue") is True and st.get_setting("continue_text") == "Продолжай",
+        )
+        st.update_settings(auto_continue=False, continue_text="Дальше")
+        check(
+            "auto_continue setting updates",
+            st.get_setting("auto_continue") is False and st.get_setting("continue_text") == "Дальше",
+        )
+        st.update_settings(auto_continue=True, continue_text="Продолжай")
 
         usage = make_usage(100.0, [("primary_window", 18000, 70), ("secondary_window", 604800, 40)])
         st.update_usage(pb, usage, None)
@@ -322,6 +334,9 @@ def bare_manager(store: StubStore):
     m.notice_lock = threading.RLock()
     m.cdp = object()
     m.op_lock = threading.Lock()
+    m.cdp_lock = threading.RLock()
+    m.continue_targets = []
+    m.continue_job = None
     m.auto_marker = None
     m.last_no_candidate_notice = 0.0
     m.notice_seq = 0
@@ -377,6 +392,10 @@ def test_build_state() -> None:
     check("state best picks highest score", state["best_id"] == "b" and by_id["b"]["best"] is True and sum(1 for e in state["profiles"] if e["best"]) == 1)
     check("state no-usage profile", by_id["c"]["has_usage"] is False and by_id["c"]["score"] is None)
     check("state counts", state["count"] == 4 and state["max_accounts"] == 100)
+    check("state auto_continue default on", state["auto_continue"] is True)
+    st.update_settings(auto_continue=False)
+    check("state auto_continue reflects setting", m.build_state()["auto_continue"] is False)
+    st.update_settings(auto_continue=True)
     check("plan label free/paid", manager_mod._plan_label("free") == "Free" and manager_mod._plan_label("plus") == "Plus" and manager_mod._plan_label("") == "—")
 
     # Tie: active wins
@@ -505,6 +524,350 @@ def test_auto_switch() -> None:
     m5._push_notice = lambda text, level="info": None
     m5._maybe_auto_switch()
     check("detached manager no auto-switch", calls5 == [])
+
+
+# --------------------------------------------------------------------------- auto-continue after switch
+class FakeContinueCDP:
+    """Scripted Codex renderer stand-in for the auto-continue state machine."""
+
+    _STR = r'("(?:[^"\\]|\\.)*")'
+
+    def __init__(self, rows=None, selected=None, composer=True, button="Возобновить", composer_text=""):
+        self.rows = list(rows or [])
+        self.selected = selected
+        self.composer = composer
+        self.button = button
+        self.composer_text = composer_text
+        self.streaming: set[str] = set()
+        self.clicks: list[str] = []
+        self.sends: list[tuple[str, str]] = []
+        self.evals: list[str] = []
+
+    def _probe(self) -> dict:
+        streaming = self.selected in self.streaming
+        btn = "Остановить" if streaming else self.button
+        text = "" if streaming else self.composer_text
+        return {
+            "rows": len(self.rows),
+            "row_ids": list(self.rows),
+            "selected": self.selected,
+            "composer": bool(self.composer),
+            "composer_text": text,
+            "button": btn,
+            "button_disabled": btn not in ("Отправить", "Остановить"),
+        }
+
+    def evaluate(self, expr: str, await_promise: bool = False, timeout: float = 12.0):
+        self.evals.append(expr)
+        if expr == manager_mod._JS_CAPTURE_SELECTED:
+            return json.dumps({"selected": self.selected, "rows": len(self.rows)})
+        if expr == manager_mod._JS_UI_PROBE:
+            return json.dumps(self._probe())
+        if "execCommand" in expr:
+            m = re.search(r"var TARGET = " + self._STR + r", TEXT = " + self._STR + r";", expr)
+            if not m:
+                return json.dumps({"ok": False, "state": "js_error", "error": "parse"})
+            tid, text = json.loads(m.group(1)), json.loads(m.group(2))
+            if self.selected != tid:
+                return json.dumps({"ok": False, "state": "not_selected", "selected": self.selected})
+            if not self.composer:
+                return json.dumps({"ok": False, "state": "no_composer"})
+            if self.composer_text:
+                return json.dumps({"ok": False, "state": "composer_busy", "text": self.composer_text})
+            if tid in self.streaming:
+                return json.dumps({"ok": False, "state": "streaming", "label": "Остановить"})
+            self.sends.append((tid, text))
+            self.streaming.add(tid)
+            self.composer_text = ""
+            return json.dumps({"ok": True, "state": "clicked", "cleared": True})
+        if "row.click" in expr:
+            m = re.search(r"var TARGET = " + self._STR + r";", expr)
+            if not m:
+                return json.dumps({"ok": False, "state": "js_error", "error": "parse"})
+            tid = json.loads(m.group(1))
+            self.clicks.append(tid)
+            if tid in self.rows:
+                self.selected = tid
+                self.composer_text = ""
+                return json.dumps({"ok": True})
+            return json.dumps({"ok": False, "state": "row_missing"})
+        return json.dumps({"ok": False, "state": "js_error", "error": "unknown expr"})
+
+
+def _drive_continue(m, t0: float | None = None, steps: int = 500, dt: float = 0.1) -> float:
+    t = time.time() if t0 is None else t0
+    for _ in range(steps):
+        if m.continue_job is None:
+            break
+        m._step_auto_continue(t)
+        t += dt
+    return t
+
+
+def test_auto_continue() -> None:
+    import shutil
+
+    tmp = Path(tempfile.mkdtemp(prefix="dd-selftest-cont-"))
+    db = tmp / "codex.db"
+    con = sqlite3.connect(db)
+    con.execute(
+        "CREATE TABLE active_chat_turns (profile TEXT NOT NULL, account_id TEXT NOT NULL, user_id TEXT NOT NULL, "
+        "thread_id TEXT NOT NULL, launch_id TEXT NOT NULL, observed_at_ms INTEGER NOT NULL, "
+        "PRIMARY KEY (profile, account_id, user_id, thread_id)) WITHOUT ROWID"
+    )
+    con.execute("INSERT INTO active_chat_turns VALUES ('p','a','u','run-1','l1',20)")
+    con.execute("INSERT INTO active_chat_turns VALUES ('p','a','u','run-2','l1',10)")
+    con.commit()
+    con.close()
+    old_db = manager_mod.ACTIVE_TURNS_DB
+    manager_mod.ACTIVE_TURNS_DB = db
+
+    def make_store(**settings) -> StubStore:
+        s = StubStore(
+            [
+                prof("a", "a@example.com", make_usage(10.0, [("primary_window", 18000, 40)])),
+                prof("b", "b@example.com", make_usage(10.0, [("primary_window", 18000, 70)])),
+            ],
+            "a",
+        )
+        s.update_settings(**settings)
+        return s
+
+    try:
+        # ---- capture: selected DOM chat first, then in-progress turns from SQLite
+        st = make_store()
+        cdp = FakeContinueCDP(rows=["open-1", "run-1", "run-2"], selected="open-1")
+        m = bare_manager(st)
+        m.cdp = cdp
+        got = m._capture_continue_targets()
+        check("auto-continue capture selected first then active turns", got == ["open-1", "run-1", "run-2"], str(got))
+        cdp2 = FakeContinueCDP(rows=["run-1"], selected="run-1")
+        m.cdp = cdp2
+        got2 = m._capture_continue_targets()
+        check("auto-continue capture dedupes selected/active", got2 == ["run-1", "run-2"], str(got2))
+        m.cdp = None
+        got3 = m._capture_continue_targets()
+        check("auto-continue capture without CDP uses active turns", got3 == ["run-1", "run-2"], str(got3))
+        check("thread id normalization strips host prefix", manager_mod.Manager._norm_thread_id("local:abc-1") == "abc-1")
+
+        # ---- full state machine: selected chat + second running chat
+        cdp = FakeContinueCDP(rows=["open-1", "run-1"], selected="open-1")
+        m = bare_manager(make_store())
+        m.cdp = cdp
+        notices: list[tuple[str, str]] = []
+        m._push_notice = lambda text, level="info": notices.append((text, level))
+        m.continue_targets = ["open-1", "run-1"]
+        m._start_auto_continue("manual")
+        check(
+            "auto-continue job scheduled",
+            m.continue_job is not None and m.continue_job["phase"] == "wait" and m.continue_targets == [],
+        )
+        _drive_continue(m)
+        check("auto-continue job finishes", m.continue_job is None)
+        check(
+            "auto-continue sends to selected and running chats",
+            cdp.sends == [("open-1", "Продолжай"), ("run-1", "Продолжай")],
+            str(cdp.sends),
+        )
+        check("auto-continue clicks the other chat row", cdp.clicks == ["run-1"], str(cdp.clicks))
+        check(
+            "auto-continue success notice",
+            bool(notices) and "2 чата" in notices[-1][0] and notices[-1][1] == "good",
+            str(notices),
+        )
+
+        # ---- empty target list discovers the currently open chat after UI returns
+        cdp = FakeContinueCDP(rows=["sel-9", "other"], selected="sel-9")
+        m = bare_manager(make_store(continue_text="Дальше"))
+        m.cdp = cdp
+        notices = []
+        m._push_notice = lambda text, level="info": notices.append((text, level))
+        m.continue_targets = []
+        m._start_auto_continue("auto")
+        _drive_continue(m)
+        check("auto-continue uses custom text and discovers selected chat", cdp.sends == [("sel-9", "Дальше")], str(cdp.sends))
+        check("auto-continue notice uses custom text", bool(notices) and "«Дальше»" in notices[-1][0], str(notices))
+
+        # ---- already streaming chat is skipped, no duplicate send
+        cdp = FakeContinueCDP(rows=["busy-1"], selected="busy-1")
+        cdp.streaming.add("busy-1")
+        m = bare_manager(make_store())
+        m.cdp = cdp
+        notices = []
+        m._push_notice = lambda text, level="info": notices.append((text, level))
+        m.continue_targets = ["busy-1"]
+        m._start_auto_continue("manual")
+        job = m.continue_job
+        _drive_continue(m)
+        check(
+            "auto-continue skips a chat with a running turn",
+            m.continue_job is None
+            and cdp.sends == []
+            and job is not None
+            and job["skipped"]
+            and job["skipped"][0]["id"] == "busy-1"
+            and notices == [],
+            str(job),
+        )
+
+        # ---- composer with an existing draft is left untouched
+        cdp = FakeContinueCDP(rows=["draft-1"], selected="draft-1", composer_text="черновик")
+        m = bare_manager(make_store())
+        m.cdp = cdp
+        m._push_notice = lambda text, level="info": None
+        m.continue_targets = ["draft-1"]
+        m._start_auto_continue("manual")
+        job = m.continue_job
+        _drive_continue(m)
+        check(
+            "auto-continue does not overwrite a draft",
+            cdp.sends == [] and job is not None and job["skipped"] and job["skipped"][0]["id"] == "draft-1",
+            str(job),
+        )
+
+        # ---- setting off -> no job, no CDP calls
+        cdp = FakeContinueCDP(rows=["x"], selected="x")
+        m = bare_manager(make_store(auto_continue=False))
+        m.cdp = cdp
+        m.continue_targets = ["x"]
+        m._start_auto_continue("auto")
+        check(
+            "auto-continue disabled does nothing",
+            m.continue_job is None and cdp.evals == [] and m.continue_targets == [],
+        )
+
+        # ---- hot swap UI not back yet -> waits while polling, then times out cleanly
+        cdp = FakeContinueCDP(rows=[], selected=None, composer=False)
+        m = bare_manager(make_store())
+        m.cdp = cdp
+        notices = []
+        m._push_notice = lambda text, level="info": notices.append((text, level))
+        m.continue_targets = ["ghost"]
+        m._start_auto_continue("auto")
+        job = m.continue_job
+        assert job is not None
+        job["ready_deadline"] = time.time() + 0.5
+        _drive_continue(m, steps=100)
+        check(
+            "auto-continue waits for UI then fails without sending",
+            m.continue_job is None
+            and cdp.sends == []
+            and len(cdp.evals) >= 2
+            and notices
+            and notices[-1][1] == "warn"
+            and "не готово" in notices[-1][0],
+            str(notices),
+        )
+
+        # ---- UI returns after a few empty polls (hot-swap recovery)
+        cdp = FakeContinueCDP(rows=[], selected=None, composer=False)
+        m = bare_manager(make_store())
+        m.cdp = cdp
+        notices = []
+        m._push_notice = lambda text, level="info": notices.append((text, level))
+        m.continue_targets = ["rec-1"]
+        m._start_auto_continue("manual")
+        t = time.time()
+        for _ in range(4):
+            m._step_auto_continue(t)
+            t += 0.3
+        checks_before = len(cdp.evals)
+        cdp.rows, cdp.selected, cdp.composer = ["rec-1"], "rec-1", True
+        _drive_continue(m, t0=t, steps=200)
+        check(
+            "auto-continue recovers when UI repopulates",
+            checks_before >= 4 and cdp.sends == [("rec-1", "Продолжай")] and m.continue_job is None,
+            str(cdp.sends),
+        )
+
+        # ---- switch finish hook starts auto-continue with the switch reason
+        cdp = FakeContinueCDP(rows=["open-1"], selected="open-1")
+        m = bare_manager(make_store())
+        m.cdp = cdp
+        notices = []
+        m._push_notice = lambda text, level="info": notices.append((text, level))
+        m.continue_targets = ["open-1"]
+        m._set_busy(
+            {
+                "kind": "switch",
+                "reason": "auto",
+                "text": "Переключаю…",
+                "started": time.time(),
+                "deadline": time.time() + 40,
+            }
+        )
+        m.pending_switch_notice = {"text": "Аккаунт переключён: b@example.com", "level": "good"}
+        m.switch_finish = ("hot_ready", time.time() - 1.0)
+        m._maybe_finish_switch(time.time())
+        check(
+            "switch finish clears busy and starts auto-continue",
+            m.busy is None
+            and m.continue_job is not None
+            and m.continue_job["reason"] == "auto"
+            and m.continue_job["targets"] == ["open-1"]
+            and notices
+            and "b@example.com" in notices[0][0],
+            str(m.continue_job),
+        )
+        _drive_continue(m)
+        check(
+            "auto-continue runs after switch finish hook",
+            cdp.sends == [("open-1", "Продолжай")] and m.continue_job is None,
+            str(cdp.sends),
+        )
+
+        # ---- unfinished switch (no finish hook) never starts a job
+        m2 = bare_manager(make_store())
+        m2.cdp = FakeContinueCDP(rows=["open-1"], selected="open-1")
+        m2.continue_targets = ["open-1"]
+        m2._set_busy(
+            {
+                "kind": "switch",
+                "reason": "manual",
+                "text": "Переключаю…",
+                "started": time.time(),
+                "deadline": time.time() + 40,
+            }
+        )
+        m2.pending_switch_notice = {"text": "…", "level": "good"}
+        m2.switch_finish = ("hot_ready", time.time() + 30.0)
+        m2._maybe_finish_switch(time.time())
+        check(
+            "auto-continue not started before switch completes",
+            m2.continue_job is None and len(m2.continue_targets) == 1,
+        )
+
+        # ---- pause cancels the queued job silently
+        cdp = FakeContinueCDP(rows=["p-1"], selected="p-1")
+        m = bare_manager(make_store())
+        m.cdp = cdp
+        notices = []
+        m._push_notice = lambda text, level="info": notices.append((text, level))
+        m.continue_targets = ["p-1"]
+        m._start_auto_continue("manual")
+        m.paused = True
+        _drive_continue(m)
+        check("pause cancels auto-continue silently", m.continue_job is None and cdp.sends == [] and notices == [])
+        m.paused = False
+
+        # ---- toggling off cancels an in-flight job
+        cdp = FakeContinueCDP(rows=["t-1"], selected="t-1")
+        st = make_store()
+        m = bare_manager(st)
+        m.cdp = cdp
+        m.continue_targets = ["t-1"]
+        m._start_auto_continue("manual")
+        m.set_auto_continue(False)
+        check(
+            "turning auto-continue off cancels active job",
+            m.continue_job is None and st.get_setting("auto_continue") is False and cdp.sends == [],
+        )
+    finally:
+        manager_mod.ACTIVE_TURNS_DB = old_db
+        try:
+            shutil.rmtree(tmp, ignore_errors=True)
+        except Exception:
+            pass
 
 
 # --------------------------------------------------------------------------- token expiry guard + helper paths
@@ -1095,7 +1458,12 @@ def test_gui_state() -> None:
         "gui state connection block",
         set(gs["connection"]) >= {"attached", "app_running", "port", "manual_port", "ever_attached", "relaunch_hold"},
     )
-    check("gui state settings block", gs["settings"]["show_pill"] is True and "launch_app_on_start" in gs["settings"])
+    check(
+        "gui state settings block",
+        gs["settings"]["show_pill"] is True
+        and gs["settings"]["auto_continue"] is True
+        and "launch_app_on_start" in gs["settings"],
+    )
     check("gui state login block", gs["login"] == {"active": False, "url": None, "inapp": False, "manual": False, "error": "", "hint": ""})
     check("gui state route block", "route" in gs and "label" in gs["route"] and "mode" in gs["route"])
     check("gui state keeps accounts", gs["count"] == 2 and gs["profiles"][0]["email"] == "a@example.com")
@@ -1122,6 +1490,19 @@ def test_gui_state() -> None:
     m.set_show_pill(True)
     check("show_pill on persisted", st.get_setting("show_pill") is True)
 
+    m.set_auto_continue(False)
+    check(
+        "auto_continue off persisted",
+        st.get_setting("auto_continue") is False
+        and m.gui_state()["settings"]["auto_continue"] is False
+        and m.build_state()["auto_continue"] is False,
+    )
+    m._handle_action({"type": "toggle_auto_continue", "value": True})
+    check(
+        "panel toggle_auto_continue switches on",
+        st.get_setting("auto_continue") is True and m.gui_state()["settings"]["auto_continue"] is True,
+    )
+
     old_procs = manager_mod.app_processes
     manager_mod.app_processes = lambda: []
     try:
@@ -1138,6 +1519,7 @@ def test_gui_state() -> None:
 
     html = (common.APP_DIR / "gui.html").read_text(encoding="utf-8")
     check("gui html present and wired", "pywebview.api" in html and "set_show_pill" in html and "set_cdp_port" in html)
+    check("gui html auto_continue toggle wired", "swAutoContinue" in html and "set_auto_continue" in html)
     check("gui html route controls", all(x in html for x in ("routeMode", "routeHint", "set_upstream_proxy", "btnRouteApply")))
     check(
         "gui html has no login window or screencast",
@@ -1154,6 +1536,12 @@ def test_gui_state() -> None:
     check("gui html no stale background-login wording", "Фоновый вход не удался" not in html)
     mod_src = (common.APP_DIR / "gui.py").read_text(encoding="utf-8")
     check("gui api has no frame/input bridge", "def login_frame" not in mod_src and "def login_input" not in mod_src)
+    check("gui api exposes auto_continue", "def set_auto_continue" in mod_src)
+    ui_src = (common.APP_DIR / "switcher_ui.js").read_text(encoding="utf-8")
+    check(
+        "panel ui exposes auto_continue toggle",
+        "toggle_auto_continue" in ui_src and "state.auto_continue" in ui_src,
+    )
     inapp_src = (common.APP_DIR / "inapp_login.py").read_text(encoding="utf-8")
     check(
         "inapp login is windowless headless",
@@ -1933,6 +2321,7 @@ def main() -> int:
         test_store,
         test_build_state,
         test_auto_switch,
+        test_auto_continue,
         test_expired_guard,
         test_login_error_path,
         test_windowless_login,
